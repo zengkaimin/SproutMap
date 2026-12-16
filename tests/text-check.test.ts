@@ -1,6 +1,41 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { hasStaleLabelBoxes, measureTextWidth } from '../src/render/text-check';
+import { LabelWidths } from '../src/render/label-widths';
+
+test('Pele checks font availability per style, caches ready widths and retries unloaded fonts', () => {
+	const checks: string[] = [];
+	let ready = false;
+	let measurements = 0;
+	const ctx = {
+		font: '',
+		measureText: (text: string) => {
+			measurements++;
+			return { width: text.length * (ready ? 10 : 7) };
+		},
+	};
+	const doc = {
+		createElement: () => ({ getContext: () => ctx }),
+		fonts: { size: 2, check: (font: string, text: string) => { checks.push(font + ':' + text); return ready; } },
+	} as unknown as Document;
+	const widths = new LabelWidths();
+	const first = widths.begin(doc, 'Arial')!;
+	assert.equal(first.width('文A', 15, 0), 14);
+	assert.equal(first.width('文B', 15, 0), 14);
+	first.width('文A', 15, 3);
+	widths.finish();
+	assert.deepEqual(checks, ['15px Arial:文AB', 'italic bold 15px Arial:文A']);
+	ready = true;
+	assert.equal(widths.begin(doc, 'Arial')!.width('文A', 15, 0), 20);
+	widths.finish();
+	assert.equal(widths.begin(doc, 'Arial')!.width('文A', 15, 0), 20);
+	widths.finish();
+	assert.equal(measurements, 4);
+	widths.clear();
+	widths.begin(doc, 'Arial')!.width('文A', 15, 0);
+	widths.finish();
+	assert.equal(measurements, 5);
+});
 
 // A node stub: `labelWidth` is what the label really measures now; null means no label element.
 function node(width: number, labelWidth: number | null, throws = false) {

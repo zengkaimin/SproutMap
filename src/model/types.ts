@@ -8,22 +8,26 @@ export interface MapNode {
 	marker: string;
 	/** Checkbox character (`' '`, `'x'`, …) or `null` when not a task. */
 	task: string | null;
+	taskGap?: string;
 	/** Continuation lines of the item, stored without their indentation. */
 	notes: string[];
+	/** List block within the parent, and raw Markdown between this node's list blocks. */
+	block?: number;
+	separators?: string[][];
 	/** Original heading spacing, optional closing hashes and prose following the section list. */
 	section?: { prefix: string; gap: string; suffix: string; tail: readonly string[]; indent: string; hadList: boolean };
 	/** Preserve original spacing, hard line breaks and numbering on unrelated edits. */
 	sourceItem?: {
-		line: string;
+		ws: string;
+		gap: string;
+		suffix: string;
 		depth: number;
 		indent: string;
-		index: number;
-		text: string;
-		task: string | null;
+		ordinal?: { start: number; offset: number };
 		blanks?: readonly string[];
 	};
 	/** Original continuation whitespace for lossless edits to neighboring topics. */
-	sourceNotes?: { depth: number; indent: string; positions: readonly number[]; lines: readonly string[]; notes: readonly string[] };
+	sourceNotes?: { depth: number; indent: string; pad?: string; positions: readonly number[]; lines: readonly string[]; notes: readonly string[] };
 	/** Whether a blank line preceded the item (loose list). */
 	blankBefore: boolean;
 	children: MapNode[];
@@ -38,6 +42,7 @@ export interface MapNode {
 export type RootMode = 'file' | 'item';
 
 export interface MapDoc {
+	references?: ReadonlyMap<string, string>;
 	/** Lines before the list block (front matter, headings, prose…). */
 	beforeLines: string[];
 	/** Lines after the list block, kept verbatim. */

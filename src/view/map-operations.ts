@@ -1,7 +1,7 @@
 import { t } from '../i18n';
 import { createNode } from '../model/parse';
-import { alignHeadings, headingLevel, insertBranch } from '../model/sections';
-import { taskState, cloneFresh, contains, fixBlankBefore, findNode, parentOf, siblingLike } from '../model/tree';
+import { alignHeadings, foldSeparators, headingLevel, insertBranch } from '../model/sections';
+import { taskState, cloneFresh, contains, fixBlankBefore, findNode, parentOf, siblingLike, walk } from '../model/tree';
 import { MapDoc, MapNode } from '../model/types';
 import type { NodeLayout } from '../render/pele-renderer';
 import type { LayoutId } from '../settings';
@@ -61,6 +61,7 @@ export function moveNodeAmongSiblings(doc: MapDoc, targetId: string, delta: -1 |
 	const current = parent.children[idx];
 	const other = parent.children[nextIdx];
 	if (!current || !other || !!headingLevel(current) !== !!headingLevel(other)) return false;
+	[current.block, other.block] = [other.block, current.block];
 	parent.children[idx] = other;
 	parent.children[nextIdx] = current;
 	alignHeadings(parent.children);
@@ -84,6 +85,11 @@ export function reparentNode(doc: MapDoc, dragId: string, newParentId: string): 
 	oldParent.children.splice(idx, 1);
 	fixBlankBefore(oldParent.children);
 
+	// Equal tree depth does not imply equal indentation under a different list marker.
+	if (!headingLevel(dragged)) walk(dragged, node => {
+		if (node.sourceItem) node.sourceItem = { ...node.sourceItem, depth: -1, ordinal: undefined };
+		if (node.sourceNotes) node.sourceNotes = { ...node.sourceNotes, depth: -1 };
+	});
 	dragged.blankBefore = !headingLevel(dragged) && loose;
 	fixBlankBefore(newParent.children);
 	return true;
@@ -106,6 +112,7 @@ export function cycleNodeTask(doc: MapDoc, targetId: string, checkboxClickOnly =
 
 function asBullet(node: MapNode): void {
 	if (!headingLevel(node)) return;
+	foldSeparators(node);
 	node.marker = '-';
 	if (node.section?.tail.length) {
 		const count = node.children.filter((n) => !headingLevel(n)).length;

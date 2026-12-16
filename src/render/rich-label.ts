@@ -1,7 +1,9 @@
 import type { MathResolver } from 'pele/core';
 import { t } from '../i18n';
-import { quoteSummary, styledLabel, tagColorIndex } from '../model/inline';
-import type { InlineStyle, NodeImage } from '../model/inline';
+import { previewPart, type QueueExcerpt } from './block-preview';
+import type { Preview } from '../model/previews';
+import { quoteSummary, topicInline, tagColorIndex } from '../model/inline';
+import type { InlineFormat, InlineStyle, NodeImage } from '../model/inline';
 import type { MapNode } from '../model/types';
 
 interface Part {
@@ -34,6 +36,7 @@ export class RichLabels {
 		private family: string,
 		private maxWidth: number,
 		private math?: MathResolver,
+		private refs?: ReadonlyMap<string, string>,
 	) {}
 
 	private token(part: Part): string {
@@ -59,8 +62,22 @@ export class RichLabels {
 		});
 	}
 
+	withPreviews(label: string, previews: Preview[], queue?: QueueExcerpt): string {
+		const parts = label ? [label] : [];
+		const counts = new Map<Preview['kind'], number>();
+		for (const item of previews) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
+		for (const [index, item] of previews.entries()) {
+			const count = counts.get(item.kind);
+			if (!count) continue;
+			counts.delete(item.kind);
+			parts.push(this.token(previewPart(item, index, count, this.maxWidth, this.size,
+				(value, font, mono) => this.measure(value, font, mono), queue)));
+		}
+		return parts.join('\n');
+	}
+
 	label(node: MapNode, image: NodeImage | null, src?: string): string {
-		let label = styledLabel(node.text, (kind, text) => this.span(kind, text)) || t('topicPlaceholder');
+		let label = topicInline(node, this.refs).label((kind, text, format) => this.span(kind, text, format)) || t('topicPlaceholder');
 		if (image && src) {
 			const width = Math.min(156, this.maxWidth - 20);
 			const height = Math.round(width * 0.62);
@@ -99,10 +116,10 @@ export class RichLabels {
 		return label;
 	}
 
-	private measure(text: string, font: number, mono = false): number {
+	private measure(text: string, font: number, mono = false, format?: InlineFormat): number {
 		if (this.canvas === undefined) this.canvas = this.doc.createElement('canvas').getContext('2d');
 		if (!this.canvas) return text.length * font;
-		this.canvas.font = `500 ${font}px ${mono ? 'monospace' : this.family}`;
+		this.canvas.font = `${format?.italic ? 'italic ' : ''}${format?.bold ? 700 : 500} ${font}px ${mono ? 'monospace' : this.family}`;
 		return this.canvas.measureText(text).width;
 	}
 
@@ -132,32 +149,40 @@ export class RichLabels {
 		} });
 	}
 
-	private span(kind: InlineStyle, text: string): string {
+	private span(kind: InlineStyle, text: string, format: InlineFormat): string {
 		if (kind === 'tag') return this.tagChip(text);
 		const mono = kind === 'code';
+		const inset = mono || format.mark ? 4 : 0;
 		const font = mono ? this.size - 1 : this.size;
 		const height = this.size + 5;
 		const chunks: string[] = [];
-		let chunk = '';
-		for (const char of text) {
-			if (chunk && this.measure(chunk + char, font, mono) > this.maxWidth - 20) {
-				chunks.push(chunk);
-				chunk = '';
+		const fullWidth = this.measure(text, font, mono, format);
+		if (fullWidth <= this.maxWidth - 20) chunks.push(text);
+		else {
+			let chunk = '';
+			for (const char of text) {
+				if (chunk && this.measure(chunk + char, font, mono, format) > this.maxWidth - 20) {
+					chunks.push(chunk);
+					chunk = '';
+				}
+				chunk += char;
 			}
-			chunk += char;
+			chunks.push(chunk);
 		}
-		chunks.push(chunk);
 		return chunks.map((value) => {
-			const width = Math.ceil(this.measure(value, font, mono)) + 8;
+			const width = Math.ceil(value === text ? fullWidth : this.measure(value, font, mono, format)) + inset * 2;
 			return this.token({ width, height, draw: (g) => {
 				g.setAttribute('class', 'sm-inline sm-' + kind);
-				if (kind !== 'strike') append(g, 'rect', {
+				if (format.linkIndex !== undefined) g.setAttribute('data-sm-link', String(format.linkIndex));
+				if (format.mark || mono) append(g, 'rect', {
 					width: width - 2, x: 1, height, rx: 4,
 					fill: mono ? 'var(--code-background, var(--pele-surface))' : 'var(--text-highlight-bg, #e7b63d66)',
 				});
-				const label = append(g, 'text', { x: 4, y: height / 2 + font * 0.35, 'font-size': font, fill: 'var(--pele-fg)' });
+				const label = append(g, 'text', { x: inset, y: height / 2 + font * 0.35, 'font-size': font, fill: 'var(--pele-fg)' });
 				if (mono) label.setAttribute('font-family', 'monospace');
-				if (kind === 'strike') label.setAttribute('text-decoration', 'line-through');
+				if (format.bold) label.setAttribute('font-weight', '700');
+				if (format.italic) label.setAttribute('font-style', 'italic');
+				if (format.strike || kind === 'link') label.setAttribute('text-decoration', format.strike ? 'line-through' : 'underline');
 				label.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
 				label.textContent = value;
 			} });

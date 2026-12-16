@@ -40,6 +40,7 @@ const obsidianStubPlugin = {
 				}
 				export class ButtonComponent {}
 				export class TextFileView {}
+				export class TFile {}
 				export class MarkdownView {}
 				export class Menu {}
 				export class Notice {}
@@ -47,6 +48,12 @@ const obsidianStubPlugin = {
 				export const editorInfoField = {};
 				export class Scope { register() {} }
 				export function loadMathJax() {}
+				export function loadPrism() {}
+				export function parseLinktext(value) {
+					const index = value.indexOf('#');
+					return index < 0 ? { path: value, subpath: '' } : { path: value.slice(0, index), subpath: value.slice(index) };
+				}
+				export function resolveSubpath(cache, subpath) { return cache.ranges?.[subpath] ?? null; }
 				export function renderMath() {}
 				export function finishRenderMath() {}
 				export class PluginSettingTab {

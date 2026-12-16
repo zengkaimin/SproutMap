@@ -1,90 +1,147 @@
 import { contentLines } from './blocks';
-const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
-const TAG_RE = /(?:^|[\s([（【])#([\p{L}\p{N}_/-]+)/gu;
-const HEX_COLOR_RE = /^[0-9a-fA-F]{3,8}$/;
-const PURE_AMOUNT_RE = /^\d+(?:[.,]\d+)?$/;
+import { inlineTokens } from './inline-tokens';
+import type { InlineToken, NodeImage, NodeLink } from './inline-tokens';
+import type { MapDoc } from './types';
+export type { NodeImage, NodeLink } from './inline-tokens';
 
-/** Converts single-dollar Obsidian LaTeX `$...$` to Pele's `$$...$$` syntax (lookbehind-free for iOS). */
 export function normalizeLatexForPele(text: string): string {
-	if (!text.includes('$')) return text;
-	let out = '';
-	let i = 0;
-	while (i < text.length) {
-		const ch = text[i];
-		if (ch === '\\' && text[i + 1] === '$') {
-			out += '\\$';
-			i += 2;
-			continue;
-		}
-		if (ch === '$' && text[i + 1] === '$') {
-			const end = text.indexOf('$$', i + 2);
-			if (end > i + 2) {
-				out += text.slice(i, end + 2);
-				i = end + 2;
-				continue;
-			}
-			out += '$$';
-			i += 2;
-			continue;
-		}
-		if (ch === '$') {
-			const next = text[i + 1];
-			if (next && !/\s/.test(next)) {
-				let close = i + 1;
-				while (close < text.length) {
-					if (text[close] === '\n') {
-						close = -1;
-						break;
-					}
-					if (text[close] === '$' && text[close - 1] !== '\\') break;
-					close += 1;
-				}
-				if (close > i + 1 && close < text.length && text[close] === '$') {
-					const inner = text.slice(i + 1, close);
-					const lastChar = inner[inner.length - 1] ?? '';
-					if (!/\s/.test(lastChar) && !PURE_AMOUNT_RE.test(inner)) {
-						out += `$$${inner}$$`;
-						i = close + 1;
-						continue;
-					}
-				}
-			}
-		}
-		out += ch ?? '';
-		i += 1;
-	}
-	return out;
+	return text.replace(/\$\$[^\n]+?\$\$|\\\$|\$((?:\\.|[^$\n\\])+)\$/g, (raw, body?: string) =>
+		body && body.trim() === body && !/^\d+(?:[.,]\d+)?$/.test(body) ? '$$' + body + '$$' : raw);
 }
 
 export function hasLatex(md: string): boolean {
-	if (!md.includes('$')) return false;
-	const normalized = normalizeLatexForPele(md);
-	return /\$\$[^$\n]+?\$\$/.test(normalized);
+	return md.includes('$') && inlineTokens(md).some(t => t.kind === 'math');
 }
 
-/** Extracts unique Obsidian `#tag` names (without leading `#`), preserving order. */
 export function extractTags(md: string): string[] {
-	if (!md.includes('#')) return [];
-	// Ignore code spans, URLs, wikilinks, and markdown links when scanning tags.
-	const cleaned = md
-		.replace(/`[^`]*`/g, ' ')
-		.replace(/!?\[\[[^\]]*\]\]/g, ' ')
-		.replace(/!?\[[^\]]*\]\([^)]*\)/g, ' ')
-		.replace(/\bhttps?:\/\/\S+/g, ' ');
-	const tags: string[] = [];
-	const seen = new Set<string>();
-	TAG_RE.lastIndex = 0;
-	let m: RegExpExecArray | null;
-	while ((m = TAG_RE.exec(cleaned)) !== null) {
-		const raw = (m[1] ?? '').replace(/\/+$/, '');
-		if (!raw || /^\d+$/.test(raw) || HEX_COLOR_RE.test(raw)) continue;
-		const key = raw.toLowerCase();
-		if (!seen.has(key)) {
-			seen.add(key);
-			tags.push(raw);
+	return md.includes('#') ? tagsOf(inlineTokens(md)) : [];
+}
+
+function tagsOf(tokens: readonly InlineToken[]): string[] {
+	const names = new Map<string, string>();
+	for (const token of tokens) {
+		if (token.kind !== 'tag') continue;
+		const name = token.text.slice(1);
+		if (!names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+	}
+	return [...names.values()];
+}
+
+export function firstImage(md: string, refs?: MapDoc['references']): NodeImage | null {
+	return md.includes('![') ? inlineTokens(md, refs).find(t => t.image)?.image ?? null : null;
+}
+
+export function linkAt(md: string, index = 0, refs?: MapDoc['references']): NodeLink | null {
+	return inlineTokens(md, refs).filter(t => t.link)[index]?.link ?? null;
+}
+
+export function firstLink(md: string, refs?: MapDoc['references']): NodeLink | null {
+	return linkAt(md, 0, refs);
+}
+
+export type InlineStyle = 'mark' | 'strike' | 'code' | 'tag' | 'literal' | 'link';
+export interface InlineFormat {
+	bold: boolean;
+	italic: boolean;
+	strike: boolean;
+	mark: boolean;
+	linkIndex?: number;
+}
+
+type Span = (kind: InlineStyle, value: string, style: InlineFormat) => string;
+
+function prepareLabel(tokens: readonly InlineToken[]): (span?: Span) => string {
+	if (tokens.length === 1 && tokens[0]?.kind === 'text') {
+		const plain = tokens[0].text.trim();
+		return () => plain;
+	}
+	const multiple = tokens.filter(t => t.link).length > 1;
+	const parts = tokens.flatMap(t => {
+		if (t.kind !== 'text' || !/[*_]/.test(t.text)) return [t];
+		return t.text.split(/(\*{1,3}|_{1,3})/).filter(Boolean).map((text, i, all): InlineToken => {
+			const word = text.startsWith('_') && /\p{L}$/u.test(all[i - 1] ?? '') && /^\p{L}/u.test(all[i + 1] ?? '');
+			return { kind: !word && /^[*_]+$/.test(text) ? 'delimiter' : 'text', text };
+		});
+	});
+	// Leave ordinary emphasis to Pele. Only take over pairs that enclose or sit inside custom SVG parts.
+	const pending = new Map<string, { index: number; special: number }>();
+	const toggle = new Set<number>();
+	let special = 0;
+	for (const [i, part] of parts.entries()) {
+		const { text, kind } = part;
+		if (kind !== 'delimiter') {
+			if (kind === 'code' || kind === 'literal' || kind === 'tag' || (multiple && part.link)) special++;
+			continue;
+		}
+		const custom = text === '==' || text === '~~';
+		if (custom) special++;
+		const open = pending.get(text);
+		if (!open) {
+			if (!/^\s/.test(parts[i + 1]?.text ?? '')) pending.set(text, { index: i, special });
+		} else if (!/\s$/.test(parts[i - 1]?.text ?? '')) {
+			if (custom || special !== open.special || pending.has('==') || pending.has('~~')) {
+				toggle.add(open.index);
+				toggle.add(i);
+			}
+			pending.delete(text);
 		}
 	}
-	return tags;
+	const runs: (string | { kind: InlineStyle; text: string; style: InlineFormat })[] = [];
+	let index = 0;
+	const active = new Set<string>();
+	for (const [i, t] of parts.entries()) {
+		if (toggle.has(i)) {
+			if (!active.delete(t.text)) active.add(t.text);
+			continue;
+		}
+		const style: InlineFormat = {
+			bold: active.has('**') || active.has('__') || active.has('***') || active.has('___'),
+			italic: active.has('*') || active.has('_') || active.has('***') || active.has('___'),
+			strike: active.has('~~'), mark: active.has('=='),
+		};
+		if (multiple && t.link) style.linkIndex = index++;
+		const kind = t.kind === 'code' || t.kind === 'literal' || t.kind === 'tag' ? t.kind :
+			style.linkIndex !== undefined ? 'link' : style.mark ? 'mark' : style.strike ? 'strike' :
+				style.bold || style.italic ? 'literal' : null;
+		runs.push(kind && t.kind !== 'math' ? { kind, text: t.text, style } : t.text);
+	}
+	return span => {
+		let result = '';
+		for (const run of runs) {
+			result += typeof run === 'string' ? run : span ? span(run.kind, run.text, run.style) : run.text;
+		}
+		return result.trim();
+	};
+}
+
+export function styledLabel(md: string, span: Span, refs?: MapDoc['references']): string {
+	return prepareLabel(inlineTokens(md, refs))(span);
+}
+
+export function displayText(md: string, refs?: MapDoc['references']): string {
+	return prepareLabel(inlineTokens(md, refs))();
+}
+
+interface TopicInline {
+	text: string;
+	refs: MapDoc['references'];
+	tokens: readonly InlineToken[];
+	tags: string[];
+	label: (span?: Span) => string;
+}
+
+// Keep semantic runs, not SVG placeholders: each render owns its own part IDs.
+const topics = new WeakMap<{ text: string }, TopicInline>();
+
+export function topicInline(node: { text: string }, refs?: MapDoc['references']): TopicInline {
+	const cached = topics.get(node);
+	if (cached && cached.text === node.text && cached.refs === refs) return cached;
+	const tokens = inlineTokens(node.text, refs);
+	const info = {
+		text: node.text, refs, tokens, tags: node.text.includes('#') ? tagsOf(tokens) : [], label: prepareLabel(tokens),
+	};
+	topics.set(node, info);
+	return info;
 }
 
 /** Deterministic 0..7 palette index for a tag name. */
@@ -96,125 +153,6 @@ export function tagColorIndex(tag: string): number {
 		h = Math.imul(h, 16777619);
 	}
 	return Math.abs(h) % 8;
-}
-
-/** Inline Markdown → label text understood by Pele (keeps bold/italic and LaTeX). */
-export function displayText(md: string): string {
-	let s = md;
-	s = s.replace(/%%.*?%%/g, '');
-	s = s.replace(/!?\[\[([^\]|]*)(?:\|([^\]]*))?\]\]/g, (_m, target: string, alias?: string) => {
-		if (alias && !(IMAGE_EXT_RE.test(target) && /^\d+(?:x\d+)?$/.test(alias))) return alias;
-		const stripped = target.replace(/\.md$/, '').replace(/#\^?/g, ' › ');
-		// Strip image extension for cleaner embedded image labels.
-		if (IMAGE_EXT_RE.test(stripped)) {
-			return stripped.split('/').pop()?.replace(IMAGE_EXT_RE, '') ?? stripped;
-		}
-		return stripped;
-	});
-	s = s.replace(/!?\[([^\]]*)\]\(([^)]*)\)/g, (m: string, label: string, url: string) =>
-		label || (m.startsWith('!') ? url.split('/').pop()?.split('?')[0] || 'Image' : url));
-	s = s.replace(/`([^`]+)`/g, '$1');
-	s = s.replace(/~~(.+?)~~/g, '$1');
-	s = s.replace(/==(.+?)==/g, '$1');
-	s = s.replace(/\[\^[^\]]+\]/g, '');
-	s = s.replace(/\s\^[\w-]+$/, '');
-	s = normalizeLatexForPele(s);
-	return s.trim();
-}
-
-export interface NodeLink {
-	/** Internal link text, for `openLinkText`. */
-	linktext?: string;
-	/** External URL. */
-	url?: string;
-}
-
-export interface NodeImage {
-	/** Vault linkpath for `![[image.png]]` or relative `![](image.png)`. */
-	linkpath?: string;
-	/** External image URL for `![](https://...)`. */
-	url?: string;
-	alt: string;
-}
-
-/** The first embedded image inside a topic, if any. */
-export function firstImage(md: string): NodeImage | null {
-	if (!md.includes('![')) return null;
-	md = md.replace(/(`+).+?\1|%%.*?%%/g, '');
-	const wiki = /!\[\[([^\]|]+?\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico))(?:\|([^\]]*))?\]\]/i.exec(md);
-	const mdImg = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(md);
-	const candidates: { index: number; img: NodeImage }[] = [];
-
-	if (wiki && wiki[1]) {
-		const target = wiki[1].trim();
-		if (IMAGE_EXT_RE.test(target)) {
-			const alt = (wiki[2] ?? '').trim() || target.split('/').pop() || target;
-			candidates.push({ index: wiki.index, img: { linkpath: target, alt } });
-		}
-	}
-	if (mdImg && mdImg[2]) {
-		let target = mdImg[2].trim();
-		try {
-			target = decodeURI(target);
-		} catch {
-			// Keep raw target if not valid URI encoding.
-		}
-		const alt = (mdImg[1] ?? '').trim() || target.split('/').pop() || 'Image';
-		const external = /^https?:\/\//i.test(target);
-		if (external || IMAGE_EXT_RE.test(target)) {
-			candidates.push({
-				index: mdImg.index,
-				img: external ? { url: target, alt } : { linkpath: target, alt },
-			});
-		}
-	}
-
-	candidates.sort((a, b) => a.index - b.index);
-	return candidates[0]?.img ?? null;
-}
-
-/** The first link inside a topic, if any (ignoring pure image embeds). */
-export function firstLink(md: string): NodeLink | null {
-	const candidates: { index: number; link: NodeLink }[] = [];
-
-	const wikiRe = /(!?)\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g;
-	let wm: RegExpExecArray | null;
-	while ((wm = wikiRe.exec(md)) !== null) {
-		if (wm[1] === '!') continue;
-		if (wm[2]) {
-			candidates.push({ index: wm.index, link: { linktext: wm[2] } });
-			break;
-		}
-	}
-
-	const mdRe = /(!?)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-	let mm: RegExpExecArray | null;
-	while ((mm = mdRe.exec(md)) !== null) {
-		if (mm[1] === '!') continue;
-		if (mm[2]) {
-			let target = mm[2];
-			try {
-				target = decodeURI(target);
-			} catch {
-				// Keep the raw target when it is not valid URI encoding.
-			}
-			const external = /^[a-z][a-z0-9+.-]*:/i.test(target);
-			candidates.push({ index: mm.index, link: external ? { url: target } : { linktext: target } });
-			break;
-		}
-	}
-
-	const bare = /\bhttps?:\/\/[^\s)>\]]+/.exec(md);
-	if (bare) {
-		// Ensure bare URL wasn't part of a Markdown image embed `![](url)`.
-		const before = md.slice(Math.max(0, bare.index - 2), bare.index);
-		if (before !== '](' || !md.slice(0, bare.index).includes('![')) {
-			candidates.push({ index: bare.index, link: { url: bare[0] } });
-		}
-	}
-
-	candidates.sort((a, b) => a.index - b.index);
-	return candidates[0]?.link ?? null;
 }
 
 /**
@@ -230,34 +168,6 @@ export function normalizeNoteLines(raw: string): string[] {
 		lines.shift();
 	}
 	return lines;
-}
-
-export type InlineStyle = 'mark' | 'strike' | 'code' | 'tag';
-
-// Links, URLs, code and math are consumed whole so a `#` inside them never becomes a tag chip.
-const STYLED_RE =
-	/(`+)(.+?)\1|\$\$[^$]+\$\$|\$[^$]+\$|!?\[\[[^\]]*\]\]|!?\[[^\]]*\]\([^)]*\)|\bhttps?:\/\/\S+|==(.+?)==|~~(.+?)~~|(^|[\s([（【])#([\p{L}\p{N}_/-]+)/gu;
-
-function isTagName(raw: string): boolean {
-	const name = raw.replace(/\/+$/, '');
-	return !!name && !/^\d+$/.test(name) && !HEX_COLOR_RE.test(name);
-}
-
-/** Protect code and math before interpreting span delimiters. Tags become `#name` chips. */
-export function styledLabel(md: string, span: (kind: InlineStyle, value: string) => string): string {
-	if (!/\x60|==|~~|#/.test(md)) return displayText(md);
-	const parts: string[] = [];
-	const hold = (part: string) => `\uE100${parts.push(part) - 1}\uE101`;
-	const masked = md.replace(STYLED_RE,
-		(raw: string, ticks?: string, code?: string, mark?: string, strike?: string, lead?: string, tag?: string) => {
-			if (ticks) return hold(span('code', code ?? ''));
-			if (mark !== undefined || strike !== undefined) {
-				return hold(span(mark !== undefined ? 'mark' : 'strike', displayText(mark ?? strike ?? '')));
-			}
-			if (tag !== undefined && isTagName(tag)) return (lead ?? '') + hold(span('tag', '#' + tag.replace(/\/+$/, '')));
-			return raw;
-		});
-	return displayText(masked).replace(/\uE100(\d+)\uE101/g, (_, i: string) => parts[Number(i)] ?? '');
 }
 
 export interface QuoteSummary {
@@ -286,13 +196,13 @@ export function quoteSummary(lines: readonly string[]): QuoteSummary | null {
 	return null;
 }
 
-export function topicImage(node: { text: string; notes: string[]; section?: { tail: readonly string[] } }): NodeImage | null {
-	const direct = firstImage(node.text);
+export function topicImage(node: { text: string; notes: string[]; section?: { tail: readonly string[] } }, refs?: MapDoc['references']): NodeImage | null {
+	const direct = node.text.includes('![') && topicInline(node, refs).tokens.find(t => t.image)?.image;
 	if (direct) return direct;
 	if (!node.notes.length && !node.section?.tail.length) return null;
 	for (const [, line] of contentLines(node.section?.tail.length ? [...node.notes, ...node.section.tail] : node.notes)) {
 		if (line.includes('![')) {
-			const image = firstImage(line);
+			const image = firstImage(line, refs);
 			if (image) return image;
 		}
 	}

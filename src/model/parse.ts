@@ -1,11 +1,10 @@
 import { contentLines } from './blocks';
-import { headingLevel } from './sections';
+import { foldSeparators, headingLevel } from './sections';
 import { MapDoc, MapNode } from './types';
 
-const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/;
-const TASK_RE = /^\[(.)\](?:[ \t]+(.*))?$/;
+const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
+const TASK_RE = /^\[(.)\](?:([ \t]+)(.*))?$/;
 const HR_RE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const FENCE_RE = /^[ \t]*(`{3,}|~{3,})/;
 
 let seq = 0;
 export function newId(): string {
@@ -58,6 +57,9 @@ function stripCols(line: string, cols: number): string {
 
 interface ListMatch {
 	ws: string;
+	gap: string;
+	taskGap?: string;
+	suffix: string;
 	marker: string;
 	task: string | null;
 	text: string;
@@ -69,29 +71,30 @@ export function matchListItem(line: string): ListMatch | null {
 	if (!m) return null;
 	const ws = m[1] ?? '';
 	const marker = m[2] ?? '-';
-	let rest = m[3] ?? '';
+	const gap = m[3] ?? '';
+	let rest = m[4] ?? '';
 	let task: string | null = null;
 	const t = TASK_RE.exec(rest);
 	if (t) {
 		task = t[1] ?? ' ';
-		rest = t[2] ?? '';
+		rest = t[3] ?? '';
 	}
-	return { ws, marker, task, text: rest.replace(/[ \t]+$/, '') };
+	const text = rest.trimEnd();
+	return { ws, marker, gap, task, taskGap: t ? t[2] ?? '' : undefined, text, suffix: rest.slice(text.length) };
 }
 
-function detectIndent(lines: string[]): string {
+function detectIndent(frames: Frame[]): string {
 	let minSpaces = Infinity;
-	for (const line of lines) {
-		const m = matchListItem(line);
-		if (!m || m.ws.length === 0) continue;
-		if (m.ws.startsWith('\t')) return '\t';
-		minSpaces = Math.min(minSpaces, m.ws.length);
+	for (const { ws } of frames) {
+		if (!ws.length) continue;
+		if (ws.startsWith('\t')) return '\t';
+		minSpaces = Math.min(minSpaces, ws.length);
 	}
 	if (minSpaces === Infinity) return '\t';
 	return ' '.repeat(Math.max(2, Math.min(4, minSpaces)));
 }
 
-function frontmatterEnd(lines: string[]): number {
+export function frontmatterEnd(lines: readonly string[]): number {
 	if (lines[0] !== '---') return 0;
 	for (let i = 1; i < lines.length; i++) {
 		const l = lines[i];
@@ -105,6 +108,7 @@ interface Frame {
 	cols: number;
 	ws: string;
 	contentCols: number;
+	notePad?: string;
 	depth: number;
 	raw: string[];
 	positions: number[];
@@ -112,41 +116,68 @@ interface Frame {
 
 const HEADING_RE = /^( {0,3})(#{1,6})([ \t]+|$)(.*)$/;
 
-/** Heading outlines and list maps share the same nodes, editing and line-number map. */
+export function linkDefinitions(lines: string[], visible?: ReadonlySet<number>): MapDoc['references'] {
+	const refs = new Map<string, string>();
+	const candidates = visible ?? Array.from(contentLines(lines, frontmatterEnd(lines)), ([i]) => i);
+	for (const i of candidates) {
+		const match = /^ {0,3}\[([^\]^]+)\]:\s*(?:<([^>]+)>|(\S+))/.exec(lines[i] ?? '');
+		if (!match) continue;
+		const id = match[1]!.trim().toLowerCase();
+		if (!refs.has(id)) refs.set(id, match[2] ?? match[3]!);
+	}
+	return refs.size ? refs : undefined;
+}
+
+/** Prose between lists belongs to their container, never to a deletable list item. */
 export function parseDoc(text: string): MapDoc {
 	const eol = text.includes('\r\n') ? '\r\n' : '\n';
 	const lines = text.split(/\r?\n/);
 	const start = frontmatterEnd(lines);
-	const headings: { index: number; match: RegExpExecArray; list: number }[] = [];
-	let listIndent = 0;
-	for (const [i, line] of contentLines(lines, start)) {
-		if (!line.trim()) continue;
-		const cols = indentCols(line);
-		if (listIndent && cols >= listIndent) continue;
-		const m = matchListItem(line);
-		listIndent = 0;
-		if (m && cols <= 3) {
-			const section = headings[headings.length - 1];
-			if (!section) return parseList(lines, i, eol);
-			if (section.list < 0) section.list = i;
-			listIndent = cols + m.marker.length + 1;
+	const visible = new Set<number>();
+	for (const [i] of contentLines(lines, start)) visible.add(i);
+	const file = createNode();
+	const stack = [file];
+	let end = lines.length;
+	while (end > start && !lines[end - 1]?.trim()) end--;
+	let cursor = 0;
+	let indent = '';
+	let beforeLines: string[] = [];
+	const preserve = (stop: number, nextList: boolean) => {
+		const parent = stack[stack.length - 1]!;
+		const raw = lines.slice(cursor, stop);
+		if (!parent.children.length) {
+			if (parent === file) beforeLines = raw;
+			else parent.notes = raw;
+		} else if (!nextList && parent.section) {
+			parent.section.tail = raw;
+		} else if (raw.length) {
+			(parent.separators ??= []).push(raw);
+		}
+	};
+	for (let i = start; i < end; i++) {
+		const line = lines[i] ?? '';
+		if (!visible.has(i) || indentCols(line) > 3) continue;
+		const match = HEADING_RE.exec(line);
+		if (!match) {
+			if (!matchListItem(line)) continue;
+			preserve(i, true);
+			const parent = stack[stack.length - 1]!;
+			const list = parseList(lines, i, end, visible);
+			indent ||= list.indent;
+			if (parent.section) {
+				if (!parent.section.hadList) parent.section.indent = list.indent;
+				parent.section.hadList = true;
+			}
+			for (const item of list.items) {
+				item.block = parent.separators?.length ?? 0;
+				parent.children.push(item);
+			}
+			cursor = list.end;
+			i = cursor - 1;
 			continue;
 		}
-		const h = HEADING_RE.exec(line);
-		if (h) headings.push({ index: i, match: h, list: -1 });
-	}
-	const first = headings[0];
-	if (!first) return parseList(lines, -1, eol);
-
-	let end = lines.length;
-	while (end > first.index + 1 && !lines[end - 1]?.trim()) end--;
-	const roots: MapNode[] = [];
-	const stack: MapNode[] = [];
-	const indent = detectIndent(lines.slice(first.index));
-	headings.forEach(({ index, match, list: startList }, i) => {
-		const stop = headings[i + 1]?.index ?? end;
-		const body = lines.slice(index + 1, stop);
-		const list = parseList(body, startList - index - 1, eol);
+		preserve(i, false);
+		cursor = i + 1;
 		const raw = match[4] ?? '';
 		const suffix = /(?:[ \t]+#+)?[ \t]*$/.exec(raw)?.[0] ?? '';
 		const title = raw.slice(0, raw.length - suffix.length);
@@ -154,60 +185,65 @@ export function parseDoc(text: string): MapDoc {
 		const node = createNode({
 			marker: match[2],
 			task: task?.[1] ?? null,
-			text: task ? task[2] ?? '' : title,
-			notes: list.beforeLines,
-			children: list.mode === 'item' ? [list.root] : list.root.children,
+			taskGap: task ? task[2] ?? '' : undefined,
+			text: task ? task[3] ?? '' : title,
 			section: {
-				prefix: match[1] ?? '', gap: match[3] ?? '', suffix, tail: list.afterLines,
-				indent: list.hasList ? list.indent : indent, hadList: list.hasList,
+				prefix: match[1] ?? '', gap: match[3] ?? '', suffix, tail: [],
+				indent: indent || '\t', hadList: false,
 			},
 		});
-		while (stack.length && (stack[stack.length - 1]?.marker.length ?? 0) >= node.marker.length) stack.pop();
-		(stack[stack.length - 1]?.children ?? roots).push(node);
+		while (stack.length > 1 && headingLevel(stack[stack.length - 1]!) >= node.marker.length) stack.pop();
+		stack[stack.length - 1]!.children.push(node);
 		stack.push(node);
-	});
-	return finish({ beforeLines: lines.slice(0, first.index), afterLines: lines.slice(end), items: roots, hasList: true, indent, eol });
+	}
+	if (stack.length > 1) preserve(end, false);
+	const only = file.children.length === 1 ? file.children[0] : undefined;
+	const root = only && (headingLevel(only) || only.children.length) ? only : file;
+	return {
+		references: text.includes(']:') ? linkDefinitions(lines, visible) : undefined,
+		beforeLines: file.children.length ? beforeLines : lines,
+		afterLines: file.children.length ? lines.slice(stack.length > 1 ? end : cursor) : [],
+		hasList: file.children.length > 0, indent: indent || '\t', eol, root, mode: root === file ? 'file' : 'item',
+	};
 }
 
-function parseList(lines: string[], begin: number, eol: string): MapDoc {
+function parseList(lines: string[], begin: number, stop: number, visible: ReadonlySet<number>) {
 	const items: MapNode[] = [];
-	if (begin < 0) {
-		return finish({ beforeLines: lines, afterLines: [], items, hasList: false, indent: '\t', eol });
-	}
-
-	const indent = detectIndent(lines.slice(begin));
-	const unitCols = indentCols(indent);
 	const stack: Frame[] = [];
-	let end = lines.length;
+	let end = stop;
 	let pendingBlank = 0;
-	let noteFence: string | null = null;
-	let noteOwner: Frame | null = null;
-
+	let codeColumn = 0;
 	const frames: Frame[] = [];
 	const pushNote = (frame: Frame, line: string) => {
 		const rel = line.startsWith(frame.ws) ? line.slice(frame.ws.length) : line.replace(/^[ \t]+/, '');
 		frame.raw.push(line);
 		frame.positions.push(frame.node.children.length);
-		frame.node.notes.push(stripCols(rel, Math.max(frame.contentCols, unitCols)));
+		// The list marker, not the document's nesting style, determines the code block baseline.
+		const note = stripCols(rel, frame.contentCols);
+		if (line.trim()) frame.notePad ??= line.slice(0, line.length - note.length);
+		frame.node.notes.push(note);
 	};
 
-	for (let i = begin; i < lines.length; i++) {
+	for (let i = begin; i < stop; i++) {
 		const line = lines[i] ?? '';
-
-		if (noteFence && noteOwner) {
-			const f = FENCE_RE.exec(line);
-			pushNote(noteOwner, line);
-			if (f && f[1] && f[1][0] === noteFence[0] && f[1].length >= noteFence.length && line.trim() === f[1]) noteFence = null;
-			continue;
-		}
 
 		if (line.trim() === '') {
 			pendingBlank += 1;
 			continue;
 		}
 
-		const m = matchListItem(line);
-		const cols = indentCols(leadingWs(line));
+		const cols = indentCols(line);
+		const last = stack[stack.length - 1];
+		if (cols < codeColumn) codeColumn = 0;
+		if (pendingBlank && last && cols >= last.cols + last.contentCols + 4) {
+			codeColumn = last.cols + last.contentCols + 4;
+		}
+		const m = !codeColumn && visible.has(i) ? matchListItem(line) : null;
+		const base = stack[0];
+		if (base && visible.has(i) && cols < base.cols + base.contentCols && HEADING_RE.test(line)) {
+			end = i - pendingBlank;
+			break;
+		}
 
 		if (m) {
 			const mCols = indentCols(m.ws);
@@ -216,20 +252,26 @@ function parseList(lines: string[], begin: number, eol: string): MapDoc {
 				text: m.text,
 				marker: m.marker,
 				task: m.task,
+				taskGap: m.taskGap,
 				blankBefore: pendingBlank > 0,
 			});
 			const parent = stack[stack.length - 1];
 			const siblings = parent?.node.children ?? items;
+			const previous = siblings[siblings.length - 1];
+			const prior = previous?.marker.slice(-1) === m.marker.slice(-1) ? previous.sourceItem?.ordinal : undefined;
 			node.sourceItem = {
-				line, depth: stack.length, indent, index: siblings.length, text: m.text, task: m.task,
+				ws: m.ws, gap: m.gap, suffix: m.suffix, depth: stack.length, indent: '',
+				ordinal: m.marker.length > 1 ? {
+					start: prior?.start ?? parseInt(m.marker, 10), offset: (prior?.offset ?? -1) + 1,
+				} : undefined,
 				blanks: pendingBlank ? lines.slice(i - pendingBlank, i) : undefined,
 			};
 			siblings.push(node);
-			const frame = { node, cols: mCols, ws: m.ws, contentCols: m.marker.length + 1, depth: stack.length, raw: [], positions: [] };
+			const contentCols = indentCols(m.ws + ' '.repeat(m.marker.length) + (m.gap || ' ')) - mCols;
+			const frame = { node, cols: mCols, ws: m.ws, contentCols, depth: stack.length, raw: [], positions: [] };
 			stack.push(frame);
 			frames.push(frame);
 			pendingBlank = 0;
-			noteOwner = null;
 			continue;
 		}
 
@@ -245,9 +287,6 @@ function parseList(lines: string[], begin: number, eol: string): MapDoc {
 				}
 				pendingBlank = 0;
 				pushNote(owner, line);
-				noteOwner = owner;
-				const f = FENCE_RE.exec(line);
-				if (f && f[1]) noteFence = f[1];
 				continue;
 			}
 		}
@@ -257,35 +296,16 @@ function parseList(lines: string[], begin: number, eol: string): MapDoc {
 		pendingBlank = 0;
 		break;
 	}
-	if (pendingBlank > 0 && end === lines.length) end = lines.length - pendingBlank;
+	if (pendingBlank > 0 && end === stop) end = stop - pendingBlank;
 
+	const indent = detectIndent(frames);
 	for (const frame of frames) {
-		if (frame.raw.length) frame.node.sourceNotes = { depth: frame.depth, indent, positions: frame.positions, lines: frame.raw, notes: [...frame.node.notes] };
+		if (frame.node.sourceItem) frame.node.sourceItem.indent = indent;
+		if (frame.raw.length) frame.node.sourceNotes = {
+			depth: frame.depth, indent, pad: frame.notePad, positions: frame.positions, lines: frame.raw, notes: [...frame.node.notes],
+		};
 	}
-	const blockLines = lines.slice(begin, end);
-	return finish({
-		beforeLines: lines.slice(0, begin),
-		afterLines: lines.slice(end),
-		items,
-		hasList: true,
-		indent: blockLines.length > 0 ? indent : '\t',
-		eol,
-	});
-}
-
-function finish(p: {
-	beforeLines: string[];
-	afterLines: string[];
-	items: MapNode[];
-	hasList: boolean;
-	indent: string;
-	eol: string;
-}): MapDoc {
-	const only = p.items.length === 1 ? p.items[0] : undefined;
-	if (only && (headingLevel(only) || only.children.length > 0)) {
-		return { ...p, mode: 'item', root: only };
-	}
-	return { ...p, mode: 'file', root: createNode({ children: p.items }) };
+	return { items, end, indent };
 }
 
 /**
@@ -297,7 +317,9 @@ export function parseOutline(text: string): MapNode[] {
 	if (HEADING_RE.test(first) || matchListItem(first)) {
 		const doc = parseDoc(text);
 		if (doc.hasList && (HEADING_RE.test(first) || !doc.afterLines.some((line) => line.trim()))) {
-			return doc.mode === 'item' ? [doc.root] : doc.root.children;
+			if (doc.mode === 'item') return [doc.root];
+			foldSeparators(doc.root);
+			return doc.root.children;
 		}
 	}
 	const roots: MapNode[] = [];

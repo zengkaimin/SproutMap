@@ -1,15 +1,18 @@
 import { RichLabels } from './rich-label';
+import type { QueueExcerpt } from './block-preview';
+import { topicPreviews } from '../model/previews';
 import { parse, register, render } from 'pele/core';
 import type { MathResolver } from 'pele/core';
 import mindmap from 'pele/diagrams/mindmap';
 import { t } from '../i18n';
-import { displayText, extractTags, topicImage, type NodeImage, firstLink } from '../model/inline';
-import { countDescendants, descendantTaskStats, taskState } from '../model/tree';
+import { topicInline, topicImage, type NodeImage } from '../model/inline';
+import { countDescendants, descendantTaskStats, pathTo, taskState } from '../model/tree';
 import { MapDoc, MapNode } from '../model/types';
 import type { BranchShapeId, BranchStyleId, LayoutId, NodeStyleId, SpacingId } from '../settings';
 import { type BoxSize, type LabelPart, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
 import { buildProgressIconSvg, buildTaperedBranchPath, taperWidthsForDepth } from './taper';
 import { measureTextWidth } from './text-check';
+import type { LabelWidths } from './label-widths';
 
 type PeleMindmapModel = Parameters<typeof mindmap.render>[0];
 type PeleMindmapNode = PeleMindmapModel['nodes'][number];
@@ -60,7 +63,9 @@ export interface RenderParams {
 	spacing: SpacingId;
 	math?: MathResolver;
 	imageSource?: (image: NodeImage) => string | undefined;
+	queueExcerpt?: QueueExcerpt;
 	fontFamily: string;
+	widths: LabelWidths;
 	fontSize: number;
 	maxNodeWidth: number;
 	idPrefix: string;
@@ -206,6 +211,8 @@ interface FlatEntry {
 	progressDone: number;
 	progressTotal: number;
 	hasNote: boolean;
+	hasLink: boolean;
+	empty: boolean;
 	image: NodeImage | null;
 	tags: string[];
 }
@@ -214,6 +221,7 @@ function buildSkeleton(
 	root: MapNode,
 	collapsedIds: ReadonlySet<string>,
 	isVirtualRoot: boolean,
+	refs?: MapDoc['references'],
 ): { source: string; entries: FlatEntry[] } {
 	const lines: string[] = ['mindmap'];
 	const entries: FlatEntry[] = [];
@@ -223,6 +231,7 @@ function buildSkeleton(
 		lines.push(`${indent}${node.id}[x]`);
 		const stats = descendantTaskStats(node);
 		const isVirt = depth === 0 && isVirtualRoot;
+		const inline = isVirt ? null : topicInline(node, refs);
 		entries.push({
 			mapNode: node,
 			parentId,
@@ -231,8 +240,10 @@ function buildSkeleton(
 			progressDone: stats.done,
 			progressTotal: stats.total,
 			hasNote: node.notes.some((line) => line.trim() !== '') || !!node.section?.tail.some((line) => line.trim()),
-			image: isVirt ? null : topicImage(node),
-			tags: isVirt ? [] : extractTags(node.text),
+			hasLink: inline?.tokens.some(t => t.link) ?? false,
+			empty: inline?.label() === '',
+			image: isVirt ? null : topicImage(node, refs),
+			tags: inline?.tags ?? [],
 		});
 		if (depth > 0 && collapsedIds.has(node.id)) return;
 		for (const child of node.children) {
@@ -264,10 +275,10 @@ function nodeClasses(
 		if (progressDone >= progressTotal) classes.push('sm-progress-complete');
 	}
 	if (image) classes.push('sm-has-image');
-	if (!isVirtualRoot && firstLink(mapNode.text) !== null) classes.push('sm-has-link');
+	if (entry.hasLink) classes.push('sm-has-link');
 	if (hasNote) classes.push('sm-has-note');
 	if (tags.length > 0) classes.push('sm-has-tags');
-	if (!isVirtualRoot && displayText(mapNode.text) === '') classes.push('sm-empty');
+	if (entry.empty) classes.push('sm-empty');
 	if (focusedIds && focusedIds.has(mapNode.id)) classes.push('sm-focused');
 	return classes.join(' ');
 }
@@ -286,7 +297,7 @@ function iconFor(entry: FlatEntry): string | undefined {
 	if (image) {
 		return 'image';
 	}
-	if (depth > 0 && firstLink(mapNode.text) !== null) {
+	if (depth > 0 && entry.hasLink) {
 		return 'link';
 	}
 	return undefined;
@@ -384,9 +395,9 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		idPrefix,
 	} = params;
 	const isVirtualRoot = doc.mode === 'file';
-	const { source, entries } = buildSkeleton(doc.root, collapsedIds, isVirtualRoot);
+	const { source, entries } = buildSkeleton(doc.root, collapsedIds, isVirtualRoot, doc.references);
 
-	const labels = new RichLabels(hostEl.ownerDocument, idPrefix, fontSize, fontFamily, maxNodeWidth, math);
+	const labels = new RichLabels(hostEl.ownerDocument, idPrefix, fontSize, fontFamily, maxNodeWidth, math, doc.references);
 	const model = parse(source) as unknown as PeleMindmapModel;
 	const entryById = new Map<string, FlatEntry>();
 	for (const entry of entries) entryById.set(entry.mapNode.id, entry);
@@ -395,8 +406,15 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		const entry = entries[idx];
 		if (!entry) return;
 		pNode.type = 0;
-		pNode.descr = entry.isVirtualRoot ? fileTitle || t('untitledNote') :
-			labels.label(entry.mapNode, entry.image, entry.image ? params.imageSource?.(entry.image) : undefined);
+		const node = entry.mapNode;
+		const previews = topicPreviews(doc, node);
+		const direct = !entry.isVirtualRoot && !entry.image && (
+			(previews[0]?.kind === 'code' && /^(`{3,}|~{3,})/.test(node.text)) ||
+			(previews[0]?.kind === 'note' && /^!\[\[[^\]]+\]\]$/.test(node.text))
+		);
+		const label = entry.isVirtualRoot ? fileTitle || t('untitledNote') : direct ? '' :
+			labels.label(node, entry.image, entry.image ? params.imageSource?.(entry.image) : undefined);
+		pNode.descr = previews.length ? labels.withPreviews(label, previews, params.queueExcerpt) : label;
 		pNode.class = nodeClasses(entry, collapsedIds, focusedIds);
 		const icon = iconFor(entry);
 		if (icon) pNode.icon = icon;
@@ -405,6 +423,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	const PADDING = 68;
 	const isCompact = layout === 'compact';
 	const result = render(model, {
+		measurer: params.widths.begin(hostEl.ownerDocument, fontFamily),
 		fontFamily,
 		fontSize,
 		padding: PADDING,
@@ -417,6 +436,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		math: labels.resolver,
 		config: { mindmap: { maxNodeWidth } },
 	});
+	params.widths.finish();
 
 	const parser = new DOMParser();
 	const parsedDoc = parser.parseFromString(result.svg, 'image/svg+xml');
@@ -848,7 +868,10 @@ export function updateSelection(
 	else handle?.remove();
 
 	// An active tag is independent of selection. Only branch focus follows the cursor.
-	if (focusedIds === undefined) return;
+	if (focusedIds !== undefined) updateFocus(map, focusedIds);
+}
+
+export function updateFocus(map: RenderedMap, focusedIds: ReadonlySet<string> | null): void {
 	map.svg.classList.toggle('sm-focus-mode', focusedIds !== null);
 	for (const node of map.nodes.values()) {
 		node.el.classList.toggle('sm-focused', focusedIds?.has(node.id) ?? false);
@@ -858,4 +881,34 @@ export function updateSelection(
 		edge.classList.toggle('sm-focused', !!(focusedIds && childId && parentId &&
 			focusedIds.has(childId) && focusedIds.has(parentId)));
 	});
+}
+
+/** Only open ↔ done keeps the icon slots and the number of counted tasks unchanged. */
+export function updateTask(map: RenderedMap, root: MapNode, id: string, previous: string | null): boolean {
+	const chain = pathTo(root, id);
+	const task = chain?.pop();
+	if (!task || !chain) return false;
+	const before = taskState(previous);
+	const after = taskState(task.task);
+	if (!((before === 'open' && after === 'done') || (before === 'done' && after === 'open'))) return false;
+	const parser = new DOMParser();
+	for (const node of [task, ...chain]) {
+		if (node !== task && node.task !== null) continue;
+		const group = map.nodes.get(node.id)?.el;
+		const icon = group?.querySelector<SVGSVGElement>('svg.pele-icon');
+		if (!group || !icon) return false;
+		let name: string;
+		if (node === task) {
+			name = 'task-' + after;
+			group.classList.replace('sm-task-' + before, 'sm-task-' + after);
+		} else {
+			const { done, total } = descendantTaskStats(node);
+			name = `progress:${done}:${total}`;
+			group.classList.toggle('sm-progress-complete', done === total);
+		}
+		const fragment = parser.parseFromString(`<svg xmlns="${SVG_NS}">${resolveIcon(name)}</svg>`, 'image/svg+xml');
+		icon.replaceChildren(...Array.from(fragment.documentElement.children));
+		icon.setAttribute('data-icon', name);
+	}
+	return true;
 }

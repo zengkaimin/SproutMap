@@ -36,6 +36,15 @@ export function buildStandaloneSvg(
 
 	const clone = svgEl.cloneNode(true) as SVGSVGElement;
 	clone.classList.remove('sm-focus-mode');
+	// Remove transcluded text, rather than hiding it with CSS: SVG files are searchable.
+	clone.querySelectorAll('.sm-embed-excerpt').forEach(el => el.remove());
+	clone.querySelectorAll('.sm-preview-note').forEach(group => {
+		const height = Number(group.querySelector('.sm-preview-bg')?.getAttribute('height'));
+		group.querySelector('.sm-preview-heading')?.setAttribute('transform', `translate(0 ${(height - 10) / 3})`);
+	});
+	clone.querySelectorAll('.sm-preview').forEach(group => {
+		for (const attr of ['role', 'tabindex', 'data-action', 'aria-label', 'data-index']) group.removeAttribute(attr);
+	});
 	// Never serialize a vault resource path or a signed remote URL. Rasterize only
 	// already loaded, readable thumbnails, without making another network request.
 	const originals = svgEl.querySelectorAll<SVGImageElement>('image.sm-thumbnail');
@@ -59,6 +68,7 @@ export function buildStandaloneSvg(
 
 	// Strip interactive-only overlays from exported artwork.
 	const stripSelectors = [
+		'.sm-preview-arrow',
 		'rect.sm-ring',
 		'circle.sm-hit-area',
 		'g.sm-add-btn',

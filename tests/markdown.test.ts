@@ -27,7 +27,10 @@ test('mixed sections preserve code, properties, prose, blank lines, skips, trail
 test('list-first documents retain their map and following headings', () => {
 	const input = '- Root\n  - Child\n\n## After\n- unrelated\n';
 	const doc = parseDoc(input);
-	assert.equal(doc.root.text, 'Root');
+	assert.equal(doc.mode, 'file');
+	assert.deepEqual(doc.root.children.map(n => n.text), ['Root', 'After']);
+	assert.equal(doc.root.children[0]?.children[0]?.text, 'Child');
+	assert.equal(doc.root.children[1]?.children[0]?.text, 'unrelated');
 	assert.equal(serializeDoc(doc).text, input);
 });
 

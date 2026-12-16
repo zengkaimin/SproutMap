@@ -1,7 +1,7 @@
-import { extractTags, tagColorIndex } from './inline';
+import { topicInline, tagColorIndex } from './inline';
 import { createNode } from './parse';
 import { headingLevel } from './sections';
-import { MapNode } from './types';
+import { MapDoc, MapNode } from './types';
 
 /** Nodes from the root down to the node with `id`, or `null`. */
 export function pathTo(root: MapNode, id: string): MapNode[] | null {
@@ -66,10 +66,11 @@ export interface TagSummary {
 }
 
 /** Collects all unique `#tag` occurrences across the tree with counts. */
-export function collectMapTags(root: MapNode): TagSummary[] {
+export function collectMapTags(root: MapNode, refs?: MapDoc['references']): TagSummary[] {
 	const map = new Map<string, TagSummary>();
 	walk(root, (n) => {
-		for (const tag of extractTags(n.text)) {
+		if (!n.text.includes('#')) return;
+		for (const tag of topicInline(n, refs).tags) {
 			const key = tag.toLowerCase();
 			const existing = map.get(key);
 			if (existing) {
@@ -99,6 +100,9 @@ export function cloneTree(node: MapNode): MapNode {
 export function cloneFresh(node: MapNode): MapNode {
 	return createNode({
 		section: node.section,
+		separators: node.separators,
+		block: node.block,
+		taskGap: node.taskGap,
 		sourceNotes: node.sourceNotes,
 		text: node.text,
 		marker: node.marker,
@@ -112,9 +116,9 @@ export function cloneFresh(node: MapNode): MapNode {
 /** A new empty node that follows the list style of `like`. */
 export function siblingLike(like: MapNode | undefined): MapNode {
 	if (!like) return createNode();
-	const ordered = /^\d{1,9}([.)])$/.exec(like.marker);
 	return createNode({
-		marker: ordered ? `1${ordered[1] ?? '.'}` : like.marker,
+		marker: like.marker,
+		block: like.block,
 		task: like.task !== null ? ' ' : null,
 		blankBefore: like.blankBefore,
 	});
@@ -123,8 +127,13 @@ export function siblingLike(like: MapNode | undefined): MapNode {
 /** Keeps a sibling group consistently tight or loose after a move. */
 export function fixBlankBefore(nodes: MapNode[]): void {
 	if (nodes.some(headingLevel)) return;
-	const first = nodes[0];
-	const loose = nodes.slice(1).some((n) => n.blankBefore);
-	if (first) first.blankBefore = false;
-	if (loose) for (const n of nodes.slice(1)) n.blankBefore = true;
+	for (let i = 0; i < nodes.length;) {
+		const first = nodes[i]!;
+		first.blankBefore = false;
+		let end = i + 1;
+		while (end < nodes.length && nodes[end]?.block === first.block) end++;
+		const rest = nodes.slice(i + 1, end);
+		if (rest.some(n => n.blankBefore)) for (const n of rest) n.blankBefore = true;
+		i = end;
+	}
 }

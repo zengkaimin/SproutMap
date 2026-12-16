@@ -1,8 +1,8 @@
 import { ButtonComponent, Keymap, MarkdownView, Menu, Notice, Platform, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon } from 'obsidian';
 import { t, tCount } from '../i18n';
-import { displayText, extractTags, topicImage, type NodeImage, firstLink, hasLatex } from '../model/inline';
+import { displayText, topicInline, topicImage, type NodeImage, linkAt } from '../model/inline';
 import { buildLineIndex, topicAtLine, type LineIndex } from '../model/line-index';
-import { parseDoc, parseOutline } from '../model/parse';
+import { linkDefinitions, parseDoc, parseOutline } from '../model/parse';
 import { idRemapper } from '../model/remap';
 import { findTopics } from '../model/search';
 import { serializeDoc, writeList } from '../model/serialize';
@@ -11,9 +11,10 @@ import { MapDoc, MapNode, RootMode } from '../model/types';
 import { buildStandaloneSvg, copyPngBlobToClipboard, svgToPngBlob } from '../render/export';
 import { deliverExport } from './export-delivery';
 import { ensureMathJaxLoaded, isMathJaxReady, resolveObsidianMath } from '../render/math';
-import { RenderedMap, renderMindmapInto, updateSelection } from '../render/pele-renderer';
+import { RenderedMap, renderMindmapInto, updateFocus, updateSelection, updateTask } from '../render/pele-renderer';
 import { hasStaleLabelBoxes, labelTextDrift } from '../render/text-check';
 import { forgetTextWidths } from 'pele/core';
+import { LabelWidths } from '../render/label-widths';
 import type SproutMapPlugin from '../main';
 import { ALL_LAYOUTS, ALL_NODE_STYLES, ALL_PALETTES, LAYOUT_LABEL_KEYS, LayoutId, MapStyle } from '../settings';
 import { ICONS } from '../ui/icons';
@@ -22,6 +23,9 @@ import { openShortcutsModal } from '../ui/shortcuts-modal';
 import { hasLinkedEditor, showLinkedLine } from './editor-link';
 import { TopicEditorOverlay } from './editor-overlay';
 import { ImagePreviewPopover } from './image-preview';
+import { topicPreviews } from '../model/previews';
+import { BlockPreviewModal } from './block-preview-modal';
+import { NoteExcerpts } from './note-excerpts';
 import { NoteAnchor, NotePopover } from './note-popover';
 import {
 	NavDirection,
@@ -49,6 +53,7 @@ interface Snapshot {
 
 interface DragState {
 	nodeId: string;
+	previewIndex?: number;
 	pointerId: number;
 	pointerType: string;
 	startX: number;
@@ -102,10 +107,13 @@ export class SproutMapView extends TextFileView {
 	private editor!: TopicEditorOverlay;
 	private notePopover!: NotePopover;
 	private imagePreview!: ImagePreviewPopover;
+	private excerpts!: NoteExcerpts;
+	private blockModal?: BlockPreviewModal;
 	private rendered: RenderedMap | null = null;
 	private needsFit = true;
 	private openingFit: { tx: number; ty: number; scale: number } | null = null;
 	private fontFamily: string | null = null;
+	private widths = new LabelWidths();
 	private textCheckFrame: number | null = null;
 	private textFixAttempts = 0;
 	private statusOverlap = 0;
@@ -174,6 +182,14 @@ export class SproutMapView extends TextFileView {
 		this.editor = new TopicEditorOverlay(this.viewportEl);
 		this.notePopover = new NotePopover(this.viewportEl);
 		this.imagePreview = new ImagePreviewPopover(this.viewportEl);
+		this.excerpts = new NoteExcerpts(this.app, () => this.file);
+		this.registerEvent(this.app.metadataCache.on('changed', file => void this.excerpts.refresh(file)));
+		const rebind = () => {
+			if (!this.renderedWhileHidden) void this.excerpts.refresh();
+		};
+		this.registerEvent(this.app.vault.on('delete', rebind));
+		this.registerEvent(this.app.vault.on('create', rebind));
+		this.registerEvent(this.app.vault.on('rename', rebind));
 		this.stylePanel = new StylePanel(this.contentEl, {
 			style: () => this.style(),
 			hasOwnStyle: () => this.plugin.hasOwnStyle(this.file?.path),
@@ -221,13 +237,18 @@ export class SproutMapView extends TextFileView {
 		// follows its text, so the bottom hints re-measure whenever it changes size.
 		const statusBar = this.contentEl.doc.querySelector<HTMLElement>('.status-bar');
 		if (statusBar) this.resizeObserver.observe(statusBar);
-		this.registerEvent(this.app.workspace.on('css-change', () => {
+		const fontsChanged = () => {
 			// A theme or font change alters text metrics, so measure and lay out again.
 			this.fontFamily = null;
 			this.textFixAttempts = 0;
+			this.widths.clear();
 			forgetTextWidths();
 			if (this.rendered) this.renderMap();
-		}));
+		};
+		this.registerEvent(this.app.workspace.on('css-change', fontsChanged));
+		const fonts = this.viewportEl.ownerDocument.fonts;
+		fonts.addEventListener('loadingdone', fontsChanged);
+		this.register(() => fonts.removeEventListener('loadingdone', fontsChanged));
 
 		this.registerEvent(
 			this.app.workspace.on('active-leaf-change', (leaf) => {
@@ -285,7 +306,7 @@ export class SproutMapView extends TextFileView {
 			this.textCheckFrame = null;
 			const svg = this.rendered?.svg;
 			if (!svg?.isConnected || !this.viewportEl.isShown() || this.editor.isOpen()) return;
-				const drift = labelTextDrift(svg);
+			const drift = labelTextDrift(svg);
 			const stale = this.renderedWhileHidden || hasStaleLabelBoxes(this.rendered!.nodes.values());
 			if ((drift === null || drift < 0.02) && !stale) {
 				this.textFixAttempts = 0;
@@ -294,6 +315,7 @@ export class SproutMapView extends TextFileView {
 			if (this.textFixAttempts >= 2) return;
 			this.textFixAttempts++;
 			const refit = this.isUntouchedFit();
+			this.widths.clear();
 			forgetTextWidths();
 			this.renderMap();
 			if (refit) this.fitInitialView();
@@ -301,6 +323,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onClose(): Promise<void> {
+		this.blockModal?.close();
 		if (this.textCheckFrame !== null) {
 			window.cancelAnimationFrame(this.textCheckFrame);
 			this.textCheckFrame = null;
@@ -313,6 +336,7 @@ export class SproutMapView extends TextFileView {
 		this.notePopover?.saveAndClose();
 		this.imagePreview?.close(false);
 		this.stylePanel?.close(false);
+		this.excerpts?.reset();
 		this.endDrag(true);
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
@@ -323,6 +347,9 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onUnloadFile(file: TFile): Promise<void> {
+		this.widths.clear();
+		this.excerpts?.reset();
+		this.blockModal?.close();
 		this.releaseLinkedEditors(file.path);
 		this.linkedSent = null;
 		this.searchUnfolded.clear();
@@ -340,6 +367,7 @@ export class SproutMapView extends TextFileView {
 		if (!clear && data === this.lastSavedText) {
 			return;
 		}
+		this.blockModal?.close();
 		this.editor?.close(false);
 		this.notePopover?.close(false);
 		this.imagePreview?.close(false);
@@ -376,6 +404,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	clear(): void {
+		this.excerpts?.reset();
+		this.blockModal?.close();
 		this.editor?.close(false);
 		this.notePopover?.close(false);
 		this.imagePreview?.close(false);
@@ -627,16 +657,23 @@ export class SproutMapView extends TextFileView {
 		if (next === this.focusMode) return;
 		this.focusMode = next;
 		if (next) this.activeTag = null;
-		this.updateFocusUi();
-		this.renderMap();
+		this.refreshFocus();
 	}
 
 	toggleTagHighlight(tag: string | null): void {
 		const next = tag && this.activeTag?.toLowerCase() === tag.toLowerCase() ? null : tag;
 		this.activeTag = next;
 		if (next) this.focusMode = false;
+		this.refreshFocus();
+	}
+
+	private refreshFocus(): void {
 		this.updateFocusUi();
-		this.renderMap();
+		if (this.rendered) updateFocus(this.rendered, this.computeFocusedIds());
+		const tag = this.activeTag?.toLowerCase();
+		this.tagBarEl.querySelectorAll<HTMLElement>('.sprout-map-tag-pill').forEach(pill => {
+			pill.toggleClass('is-active', pill.dataset.tag === tag);
+		});
 	}
 
 	/** How this note's map looks: its own settings over the plugin defaults. */
@@ -691,8 +728,7 @@ export class SproutMapView extends TextFileView {
 			evt.stopPropagation();
 			this.focusMode = false;
 			this.activeTag = null;
-			this.updateFocusUi();
-			this.renderMap();
+			this.refreshFocus();
 			this.viewportEl.focus({ preventScroll: true });
 		});
 	}
@@ -1188,6 +1224,7 @@ export class SproutMapView extends TextFileView {
 				}
 				this.drag = {
 					nodeId: id,
+					previewIndex: this.previewIndex(target),
 					pointerId: evt.pointerId,
 					pointerType: evt.pointerType,
 					startX: evt.clientX,
@@ -1274,18 +1311,19 @@ export class SproutMapView extends TextFileView {
 		// Native Obsidian hover preview for wikilinks inside topics.
 		this.registerDomEvent(this.viewportEl, 'mouseover', (evt: MouseEvent) => {
 			const target = evt.target as Element | null;
+			if (target?.closest('.sm-preview')) return;
 			const nodeEl = target?.closest('g.pele-node.sm-has-link');
 			if (!nodeEl || !this.file) return;
 			const id = nodeEl.getAttribute('data-id');
 			if (!id) return;
 			const node = findNode(this.doc.root, id);
-			const link = node ? firstLink(node.text) : null;
+			const link = node ? this.eventLink(node, evt) : null;
 			if (!link?.linktext) return;
 			this.app.workspace.trigger('hover-link', {
 				event: evt,
 				source: SPROUT_VIEW_TYPE,
 				hoverParent: this,
-				targetEl: nodeEl,
+				targetEl: target?.closest('[data-sm-link]') ?? nodeEl,
 				linktext: link.linktext,
 				sourcePath: this.file.path,
 			});
@@ -1294,6 +1332,17 @@ export class SproutMapView extends TextFileView {
 		// MindNode keyboard navigation & editing shortcuts (both directly on viewportEl and when this leaf is active).
 		this.registerDomEvent(this.viewportEl, 'keydown', (evt: KeyboardEvent) => {
 			if (this.editor.isOpen() || this.notePopover.isOpen() || evt.targetNode?.instanceOf(HTMLButtonElement)) return;
+			const target = evt.targetNode;
+			if (target?.instanceOf(Element) && (evt.key === 'Enter' || evt.key === ' ')) {
+				const index = this.previewIndex(target);
+				const id = target.closest('g.pele-node')?.getAttribute('data-id');
+				if (id && index !== undefined) {
+					evt.preventDefault();
+					evt.stopPropagation();
+					this.openBlockPreview(id, index);
+					return;
+				}
+			}
 			this.handleKeydown(evt);
 		});
 
@@ -1517,7 +1566,7 @@ export class SproutMapView extends TextFileView {
 
 		let needsMath = false;
 		walk(this.doc.root, (n) => {
-			if (!needsMath && hasLatex(n.text)) needsMath = true;
+			if (!needsMath && n.text.includes('$') && topicInline(n, this.doc.references).tokens.some(t => t.kind === 'math')) needsMath = true;
 		});
 		if (needsMath && !isMathJaxReady()) {
 			void ensureMathJaxLoaded().then((loaded) => {
@@ -1529,6 +1578,7 @@ export class SproutMapView extends TextFileView {
 
 		const style = this.style();
 		this.renderedWhileHidden = !this.viewportEl.isShown();
+		this.excerpts.beginRender();
 		this.rendered = renderMindmapInto(this.stageEl, {
 			doc: this.doc,
 			fileTitle: this.file?.basename ?? t('untitledNote'),
@@ -1541,13 +1591,16 @@ export class SproutMapView extends TextFileView {
 			branchShape: style.branchShape,
 			spacing: style.spacing,
 			imageSource: (img) => this.imageSource(img),
+			queueExcerpt: this.excerpts.queue,
 			math: needsMath ? resolveObsidianMath : undefined,
 			fontFamily: this.fontFamily,
+			widths: this.widths,
 			fontSize: style.fontSize,
 			maxNodeWidth: style.maxNodeWidth,
 			idPrefix: this.renderPrefix,
 		});
 
+		if (!this.renderedWhileHidden) void this.excerpts.refresh();
 		this.renderTagBar();
 		this.updateFoldUi();
 		this.updateMobileDeleteState();
@@ -1555,7 +1608,7 @@ export class SproutMapView extends TextFileView {
 		this.syncLinkedEditor();
 		this.plugin.syncActiveStatusBar();
 
-		const isEmpty = this.doc.mode === 'file' && this.doc.root.children.length === 0;
+		const isEmpty = this.doc.mode === 'file' && this.doc.root.children.length === 0 && !this.stageEl.querySelector('.sm-preview');
 		const wasHidden = this.emptyStateEl.hasClass('is-hidden');
 		this.emptyStateEl.toggleClass('is-hidden', !isEmpty);
 		if (wasHidden && isEmpty) this.updateStatusBarClearance();
@@ -1576,7 +1629,7 @@ export class SproutMapView extends TextFileView {
 
 	private renderTagBar(): void {
 		if (!this.tagBarEl) return;
-		const tags = collectMapTags(this.doc.root);
+		const tags = collectMapTags(this.doc.root, this.doc.references);
 		if (
 			this.activeTag &&
 			!tags.some((item) => item.tag.toLowerCase() === this.activeTag?.toLowerCase())
@@ -1596,7 +1649,7 @@ export class SproutMapView extends TextFileView {
 			const isActive = this.activeTag?.toLowerCase() === item.tag.toLowerCase();
 			const pill = this.tagBarEl.createEl('button', {
 				cls: isActive ? 'sprout-map-tag-pill is-active' : 'sprout-map-tag-pill',
-				attr: { type: 'button' },
+				attr: { type: 'button', 'data-tag': item.tag.toLowerCase() },
 			});
 			pill.setCssProps({ '--sm-tag-color': `var(--pele-series-${item.colorIndex + 1})` });
 			pill.createSpan({ cls: 'sprout-map-tag-dot' });
@@ -1617,15 +1670,13 @@ export class SproutMapView extends TextFileView {
 		if (this.activeTag) {
 			const want = this.activeTag.toLowerCase();
 			const ids = new Set<string>();
-			walk(this.doc.root, (n) => {
-				const nodeTags = extractTags(n.text);
-				if (nodeTags.some((tag) => tag.toLowerCase() === want)) {
-					const chain = pathTo(this.doc.root, n.id);
-					if (chain) {
-						for (const a of chain) ids.add(a.id);
-					}
-				}
-			});
+			const visit = (node: MapNode): boolean => {
+				let hit = node.text.includes('#') && topicInline(node, this.doc.references).tags.some(tag => tag.toLowerCase() === want);
+				for (const child of node.children) if (visit(child)) hit = true;
+				if (hit) ids.add(node.id);
+				return hit;
+			};
+			visit(this.doc.root);
 			if (ids.size === 0) return null;
 			return ids;
 		}
@@ -1651,11 +1702,26 @@ export class SproutMapView extends TextFileView {
 		return dest ? this.app.vault.getResourcePath(dest) : undefined;
 	}
 
+	private previewIndex(target: Element): number | undefined {
+		const part = target.closest('[data-action="preview-block"]');
+		return part ? Number(part.getAttribute('data-index')) : undefined;
+	}
+
+	private openBlockPreview(id: string, index: number): void {
+		const node = findNode(this.doc.root, id);
+		if (!node) return;
+		const items = topicPreviews(this.doc, node);
+		if (!items[index]) return;
+		this.blockModal?.close();
+		this.blockModal = new BlockPreviewModal(this.app, items, index, this.excerpts);
+		this.blockModal.open();
+	}
+
 	private openImagePreview(nodeId: string): void {
 		const node = findNode(this.doc.root, nodeId);
 		const layout = this.rendered?.nodes.get(nodeId);
 		if (!node || !layout) return;
-		const img = topicImage(node);
+		const img = topicImage(node, this.doc.references);
 		if (!img) return;
 
 		const src = img.url ?? this.imageSource(img);
@@ -1706,7 +1772,7 @@ export class SproutMapView extends TextFileView {
 		const notes = editTail && node.section ? [...node.section.tail] : node.notes;
 		this.notePopover.open({
 			nodeId,
-			title: displayText(node.text) || t('topicPlaceholder'),
+			title: displayText(node.text, this.doc.references) || t('topicPlaceholder'),
 			notes,
 			preserveSpacing: !!node.section || !!node.sourceNotes,
 			anchor,
@@ -1786,12 +1852,19 @@ export class SproutMapView extends TextFileView {
 		this.updateHistoryUi();
 	}
 
-	private commitChange(): void {
+	private commitChange(task?: { id: string; previous: string | null }): void {
 		const serialized = serializeDoc(this.doc);
+		this.doc.references = serialized.text.includes(']:') ? linkDefinitions(serialized.text.split(this.doc.eol)) : undefined;
 		this.data = serialized.text;
 		this.lastSavedText = serialized.text;
 		this.requestSave();
 		this.updateHistoryUi();
+		if (task && this.rendered && updateTask(this.rendered, this.doc.root, task.id, task.previous)) {
+			this.lineIndex = null;
+			this.syncLinkedEditor();
+			this.plugin.syncActiveStatusBar();
+			return;
+		}
 		this.renderMap();
 	}
 
@@ -1871,12 +1944,13 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private toggleTask(id: string, checkboxClickOnly: boolean): void {
+		const previous = findNode(this.doc.root, id)?.task ?? null;
 		this.pushUndo();
 		if (!cycleNodeTask(this.doc, id, checkboxClickOnly)) {
 			this.undoStack.pop();
 			return;
 		}
-		this.commitChange();
+		this.commitChange({ id, previous });
 	}
 
 	private toggleCollapse(id: string): void {
@@ -2150,6 +2224,11 @@ export class SproutMapView extends TextFileView {
 		// Tap/click release on a node (rapid double-click on unselected node OR second click on selected node).
 		if (!cancelled && !drag.active) {
 			if (drag.pointerType === 'touch') this.selectNode(drag.nodeId, false);
+			if (drag.previewIndex !== undefined) {
+				this.lastNodeTap = null;
+				this.openBlockPreview(drag.nodeId, drag.previewIndex);
+				return;
+			}
 			const now = performance.now();
 			const isDoubleTap =
 				this.lastNodeTap !== null &&
@@ -2166,8 +2245,13 @@ export class SproutMapView extends TextFileView {
 		}
 	}
 
+	private eventLink(node: MapNode, evt?: MouseEvent) {
+		const part = (evt?.target as Element | null)?.closest?.('[data-sm-link]');
+		return linkAt(node.text, Number(part?.getAttribute('data-sm-link') ?? 0), this.doc.references);
+	}
+
 	private openNodeLink(node: MapNode, evt?: MouseEvent): boolean {
-		const link = firstLink(node.text);
+		const link = this.eventLink(node, evt);
 		if (!link) return false;
 		if (link.linktext && this.file) {
 			void this.app.workspace.openLinkText(link.linktext, this.file.path, evt ? Keymap.isModEvent(evt) : false);
@@ -2203,9 +2287,9 @@ export class SproutMapView extends TextFileView {
 			const node = findNode(this.doc.root, nodeId);
 			const isRoot = nodeId === this.doc.root.id;
 			const isVirtualRoot = this.doc.mode === 'file' && isRoot;
-			const link = node && !isVirtualRoot ? firstLink(node.text) : null;
-			const img = node && !isVirtualRoot ? topicImage(node) : null;
-			const nodeTags = node && !isVirtualRoot ? extractTags(node.text) : [];
+			const link = node && !isVirtualRoot ? this.eventLink(node, evt) : null;
+			const img = node && !isVirtualRoot ? topicImage(node, this.doc.references) : null;
+			const nodeTags = node && !isVirtualRoot ? topicInline(node, this.doc.references).tags : [];
 
 			menu.addItem((item) =>
 				item
@@ -2290,8 +2374,14 @@ export class SproutMapView extends TextFileView {
 				);
 			}
 
-			if (img || link) {
+			const previews = node && topicPreviews(this.doc, node);
+			if (img || link || previews?.length) {
 				menu.addSeparator();
+				if (previews?.length) {
+					const index = evt?.targetNode?.instanceOf(Element) ? this.previewIndex(evt.targetNode) : undefined;
+					menu.addItem(item => item.setTitle(t('previewOpen')).setIcon('scan-eye')
+						.onClick(() => this.openBlockPreview(nodeId, index ?? 0)));
+				}
 				if (img) {
 					menu.addItem((item) =>
 						item
