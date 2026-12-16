@@ -12,7 +12,7 @@ import { buildStandaloneSvg, copyPngBlobToClipboard, svgToPngBlob } from '../ren
 import { deliverExport } from './export-delivery';
 import { ensureMathJaxLoaded, isMathJaxReady, resolveObsidianMath } from '../render/math';
 import { RenderedMap, renderMindmapInto, updateSelection } from '../render/pele-renderer';
-import { labelTextDrift } from '../render/text-check';
+import { hasStaleLabelBoxes, labelTextDrift } from '../render/text-check';
 import { forgetTextWidths } from 'pele/core';
 import type SproutMapPlugin from '../main';
 import { ALL_LAYOUTS, ALL_NODE_STYLES, ALL_PALETTES, LAYOUT_LABEL_KEYS, LayoutId, MapStyle } from '../settings';
@@ -233,6 +233,7 @@ export class SproutMapView extends TextFileView {
 			this.app.workspace.on('active-leaf-change', (leaf) => {
 				if (leaf === this.leaf && !this.editor?.isOpen() && !this.notePopover?.isOpen()) {
 					this.focusCanvas();
+					this.scheduleTextCheck();
 				}
 			}),
 		);
@@ -284,8 +285,9 @@ export class SproutMapView extends TextFileView {
 			this.textCheckFrame = null;
 			const svg = this.rendered?.svg;
 			if (!svg?.isConnected || !this.viewportEl.isShown() || this.editor.isOpen()) return;
-			const drift = labelTextDrift(svg);
-			if (drift === null || drift < 0.02) {
+				const drift = labelTextDrift(svg);
+			const stale = this.renderedWhileHidden || hasStaleLabelBoxes(this.rendered!.nodes.values());
+			if ((drift === null || drift < 0.02) && !stale) {
 				this.textFixAttempts = 0;
 				return;
 			}
@@ -897,6 +899,9 @@ export class SproutMapView extends TextFileView {
 		});
 	}
 
+
+	/** Set when the last render measured boxes while the pane was hidden; re-render on show. */
+	private renderedWhileHidden = false;
 
 	private updateHistoryUi(): void {
 		if (this.undoBtnEl) {
@@ -1523,6 +1528,7 @@ export class SproutMapView extends TextFileView {
 		}
 
 		const style = this.style();
+		this.renderedWhileHidden = !this.viewportEl.isShown();
 		this.rendered = renderMindmapInto(this.stageEl, {
 			doc: this.doc,
 			fileTitle: this.file?.basename ?? t('untitledNote'),

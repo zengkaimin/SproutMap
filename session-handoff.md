@@ -41,6 +41,8 @@
 
 - [x] 滚轮快速缩放渲染修复：Chromium 在 Obsidian 全局 `text-rendering: optimizeLegibility` 下会缓存并放大旧缩放级别的 SVG 字形位图，快速滚轮时文字以错误尺寸合成、直到重绘失效才恢复（实测快速往返缩放中标签偏差 22.9%）。`.sprout-map-stage` 改用 `geometricPrecision` 后字形按当前 CTM 精确重绘，48 组往返缩放探针偏差降到 0.5%、无错帧，0.62 倍截图文字贴合节点框。回归入口：`tests/gestures.test.ts` 覆盖视口，字形行为靠 Obsidian 内探针实测。
 
+- [x] 修复“放一会儿再移动就错位”：根因是窗格隐藏（display:none，如后台标签页里 Obsidian Sync 拉来改动触发 setViewData → renderMap）时 Chromium 的 getBBox 返回 0，无框叶子主题的盒子冻成 44×28 最小值，自定义布局按错误盒宽把子主题放得太靠左，可见后文字按真实宽度绘制就压到父主题；原来的自愈检查只比对文字度量（可见后已一致）发现不了。修复：渲染时 getBBox 为 0 改用 canvas 文字度量估算盒宽（`measureTextWidth`）；`scheduleTextCheck` 增加 `hasStaleLabelBoxes`（可见后比对每个节点盒宽与标签实际 getBBox 宽度，正常盒子有 ≥16 单位余量）和 `renderedWhileHidden` 标记，切回标签页/尺寸变化时自动重渲染精确修正。`tests/text-check.test.ts` 4 项。
+
 ## 未完成
 - [ ] 完成移动端与桌面端人工交互验收。
 
@@ -74,7 +76,7 @@
 - 虚拟根节点（`file` 模式）编辑时调用 `app.fileManager.renameFile` 原生重命名笔记；单顶层父节点（`item` 模式）直接编辑列表根节点文本。
 
 ## 最近更新
-- 2026-12-16 11:56：为提交 Obsidian 社区目录做合规修改并发布 v1.0.1：LICENSE 版权人改为 zengkaimin（原 sample 的 Dynalist Inc.）；manifest/package 的 description 改为动作开头、去掉 MindNode 商标，136 字符、句号结尾；README 增加 License 段并标注打包了 Pele（MIT, © 2026 kepano, obsidianmd/pele）。提交入口为 community.obsidian.md（需 Obsidian 账号 + 关联 GitHub），不再向 obsidian-releases 提 PR。未改动 `src/settings.ts` 的 `getSettingDefinitions()` warning（当前 obsidian 类型未提供该 API，保留 1 条 warning）。
+- 2026-12-16 12:56：修复隐藏窗格渲染导致的节点错位（见“已完成”）。实测：把窗格 display:none 重渲染（旧逻辑会冻成 44 宽盒子），新逻辑 canvas 估算出 199.76，自愈后精确值 199.7656，父子间距恢复 36。135/135 测试、lint 0 错误。测试笔记哈希未变（`8103163a…`）。- 2026-12-16 11:56：为提交 Obsidian 社区目录做合规修改并发布 v1.0.1：LICENSE 版权人改为 zengkaimin（原 sample 的 Dynalist Inc.）；manifest/package 的 description 改为动作开头、去掉 MindNode 商标，136 字符、句号结尾；README 增加 License 段并标注打包了 Pele（MIT, © 2026 kepano, obsidianmd/pele）。提交入口为 community.obsidian.md（需 Obsidian 账号 + 关联 GitHub），不再向 obsidian-releases 提 PR。未改动 `src/settings.ts` 的 `getSettingDefinitions()` warning（当前 obsidian 类型未提供该 API，保留 1 条 warning）。
 - 2026-12-16 11:40：按用户反馈修复滚轮快速放大缩小时文字渲染错位（见“已完成”）。根因是 Chromium 在 `optimizeLegibility` 下把 SVG 文字当合成位图按旧缩放复用；修复为导图舞台声明 `text-rendering: geometricPrecision`（styles.css）。构建、131/131 测试、lint 0 错误 1 条既有警告；已同步 knowledge_base 并重载，48 组快速往返缩放探针 bad:0、最大偏差 1.005，0.62 倍截图正常。测试笔记哈希仍为 `8103163a…`，未动。真机触摸板 pinch 未实测。
 - 2026-12-16 11:22：用户问手机端导出的 PNG 去哪了。查明 `<a download>` 在手机端无效且误报成功；按用户选择改为手机走系统分享面板、不支持时存进附件文件夹（本库为 `Attachments/`），电脑保持下载。131/131 测试、lint 0 错误。库里没有写入导出文件。测试笔记在 11:15:47 由本机 Mac mini 改动（Standalone SVG 下 3 个测试子主题被删，哈希现为 `8103163a…`），发生在上一轮结束后、本次操作前，推测为用户试删除，未动。真机未测。
 - 2026-12-16 11:14：节点控件精简（见“已完成”）。实测发现紧凑间距平衡布局子节点离父节点边框只有约 25 单位，圆点放边框外时 + 会压到子节点，所以圆点居中在边框上。DOM 量测 6 布局 × 2 外观 × 2 间距：圆点、+、折叠计数与其他节点无重叠；elementFromPoint 命中 + → add-child、选中圆点 → toggle-collapse、未选中隐藏圆点 → 节点本身；派发真实 pointerdown 点圆点后折叠成功。手机删除按钮在中心主题时禁用。125/125 测试（新增 + 几何 42 项、配色 1 项）、lint 0 错误 1 条既有警告、impeccable detect 无问题。测试笔记哈希仍为 `487693fa…`，主题仍为 system，截图已删。

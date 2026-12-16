@@ -9,6 +9,7 @@ import { MapDoc, MapNode } from '../model/types';
 import type { BranchShapeId, BranchStyleId, LayoutId, NodeStyleId, SpacingId } from '../settings';
 import { type BoxSize, type LabelPart, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
 import { buildProgressIconSvg, buildTaperedBranchPath, taperWidthsForDepth } from './taper';
+import { measureTextWidth } from './text-check';
 
 type PeleMindmapModel = Parameters<typeof mindmap.render>[0];
 type PeleMindmapNode = PeleMindmapModel['nodes'][number];
@@ -455,13 +456,22 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 			let rx = 10;
 			try {
 				const box = nodeEl.getBBox();
+				// Hidden or detached panes report a zero bbox; fall through to the text estimate.
+				if (box.width < 1 && box.height < 1) throw new Error('zero bbox');
 				const symW = Math.max(Math.abs(box.x), Math.abs(box.x + box.width)) * 2;
 				const symH = Math.max(Math.abs(box.y), Math.abs(box.y + box.height)) * 2;
 				width = Math.max(box.width + 20, symW + 16, 44);
 				height = Math.max(box.height + 10, symH + 8, 28);
 				rx = Math.min(10, height / 2);
 			} catch {
-				// Detached fallback
+				// Canvas metrics work without a layout, so estimate the box from the label text.
+				// The next visible render re-measures exactly and self-heals any slack.
+				const entry = entryById.get(id);
+				const weight = entry?.depth === 0 ? 650 : entry?.depth === 1 ? 560 : 400;
+				const textWidth = measureTextWidth(ownerDoc, `${weight} ${fontSize}px ${fontFamily}`, nodeEl.textContent ?? '');
+				width = Math.min(Math.max(textWidth + 20, 44), maxNodeWidth + 60);
+				height = Math.max(peleTextHeight(fontSize, labelParts(nodeEl, fontSize)) + 10, 28);
+				rx = Math.min(10, height / 2);
 			}
 			measuredBoxes.set(id, { width, height, rx, hasRect: false });
 		}
