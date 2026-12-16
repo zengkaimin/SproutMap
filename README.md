@@ -74,3 +74,9 @@ Copy `main.js`, `manifest.json`, and `styles.css` into:
 ```
 
 Then reload Obsidian and enable **Sprout Map** in **Settings → Community plugins**.
+
+## License
+
+Released under the [0BSD license](LICENSE).
+
+Sprout Map bundles [Pele](https://github.com/obsidianmd/pele) (`pele/core`, `pele/diagrams/mindmap`) for mind map layout and rendering, used under the MIT License — Copyright (c) 2026 kepano.

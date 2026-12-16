@@ -1,7 +1,7 @@
 {
 	"name": "sprout-map",
-	"version": "1.0.0",
-	"description": "MindNode-style mind maps rendered directly from Markdown lists with Pele and live two-way sync.",
+	"version": "1.0.1",
+	"description": "Turn Markdown lists into visual mind maps with six layouts, focus mode, visual tags, notes, and live two-way sync.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {

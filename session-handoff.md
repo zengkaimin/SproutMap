@@ -74,6 +74,7 @@
 - 虚拟根节点（`file` 模式）编辑时调用 `app.fileManager.renameFile` 原生重命名笔记；单顶层父节点（`item` 模式）直接编辑列表根节点文本。
 
 ## 最近更新
+- 2026-12-16 11:56：为提交 Obsidian 社区目录做合规修改并发布 v1.0.1：LICENSE 版权人改为 zengkaimin（原 sample 的 Dynalist Inc.）；manifest/package 的 description 改为动作开头、去掉 MindNode 商标，136 字符、句号结尾；README 增加 License 段并标注打包了 Pele（MIT, © 2026 kepano, obsidianmd/pele）。提交入口为 community.obsidian.md（需 Obsidian 账号 + 关联 GitHub），不再向 obsidian-releases 提 PR。未改动 `src/settings.ts` 的 `getSettingDefinitions()` warning（当前 obsidian 类型未提供该 API，保留 1 条 warning）。
 - 2026-12-16 11:40：按用户反馈修复滚轮快速放大缩小时文字渲染错位（见“已完成”）。根因是 Chromium 在 `optimizeLegibility` 下把 SVG 文字当合成位图按旧缩放复用；修复为导图舞台声明 `text-rendering: geometricPrecision`（styles.css）。构建、131/131 测试、lint 0 错误 1 条既有警告；已同步 knowledge_base 并重载，48 组快速往返缩放探针 bad:0、最大偏差 1.005，0.62 倍截图正常。测试笔记哈希仍为 `8103163a…`，未动。真机触摸板 pinch 未实测。
 - 2026-12-16 11:22：用户问手机端导出的 PNG 去哪了。查明 `<a download>` 在手机端无效且误报成功；按用户选择改为手机走系统分享面板、不支持时存进附件文件夹（本库为 `Attachments/`），电脑保持下载。131/131 测试、lint 0 错误。库里没有写入导出文件。测试笔记在 11:15:47 由本机 Mac mini 改动（Standalone SVG 下 3 个测试子主题被删，哈希现为 `8103163a…`），发生在上一轮结束后、本次操作前，推测为用户试删除，未动。真机未测。
 - 2026-12-16 11:14：节点控件精简（见“已完成”）。实测发现紧凑间距平衡布局子节点离父节点边框只有约 25 单位，圆点放边框外时 + 会压到子节点，所以圆点居中在边框上。DOM 量测 6 布局 × 2 外观 × 2 间距：圆点、+、折叠计数与其他节点无重叠；elementFromPoint 命中 + → add-child、选中圆点 → toggle-collapse、未选中隐藏圆点 → 节点本身；派发真实 pointerdown 点圆点后折叠成功。手机删除按钮在中心主题时禁用。125/125 测试（新增 + 几何 42 项、配色 1 项）、lint 0 错误 1 条既有警告、impeccable detect 无问题。测试笔记哈希仍为 `487693fa…`，主题仍为 system，截图已删。

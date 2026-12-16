@@ -1,9 +1,9 @@
 {
 	"id": "sprout-map",
 	"name": "Sprout Map",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"minAppVersion": "1.8.7",
-	"description": "MindNode-style mind maps for native Markdown lists: six layouts, focus mode, visual tags, notes, and live two-way sync with zero extra formats.",
+	"description": "Turn Markdown lists into visual mind maps with six layouts, focus mode, visual tags, notes, and live two-way sync. No extra file format.",
 	"author": "zengkaimin",
 	"authorUrl": "https://github.com/zengkaimin",
 	"isDesktopOnly": false
