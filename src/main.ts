@@ -1,134 +1,185 @@
-import {
-	Editor,
-	MarkdownView,
-	MarkdownFileInfo,
-	Modal,
-	Notice,
-	Plugin,
-} from 'obsidian';
-import {
-	DEFAULT_SETTINGS,
-	MyPluginSettings,
-	SampleSettingTab,
-} from './settings';
+import { MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
+import { registerCommands, toggleActiveLeafMindMap } from './commands';
+import { t } from './i18n';
+import { hasOwnStyle, loadSettingsData, setNoteStyle, styleFor } from './map-style';
+import { MapStyle, SproutMapSettingTab, SproutMapSettings } from './settings';
+import { ICONS, registerSproutIcons } from './ui/icons';
+import { editorLinkExtension } from './view/editor-link';
+import { SPROUT_VIEW_TYPE, SproutMapView } from './view/sprout-map-view';
 
-// Remember to rename these classes and interfaces!
+export default class SproutMapPlugin extends Plugin {
+	settings!: SproutMapSettings;
+	private statusBarEl: HTMLElement | null = null;
 
-/**
- * The plugin's entry point. Obsidian creates one instance of this class
- * when the plugin is enabled and calls {@link MyPlugin.onload}.
- */
-export default class MyPlugin extends Plugin {
-	/** The current settings, loaded in {@link MyPlugin.onload}. */
-	settings!: MyPluginSettings;
-
-	/**
-	 * Called when the plugin is enabled. Register commands, views and
-	 * event handlers here, so Obsidian can remove them when the plugin
-	 * is disabled.
-	 */
-	async onload() {
+	async onload(): Promise<void> {
 		await this.loadSettings();
+		registerSproutIcons();
 
-		// This creates an icon in the left ribbon.
-		this.addRibbonIcon('dice', 'Sample', (_evt: MouseEvent) => {
-			// Called when the user clicks the icon.
-			new Notice('This is a notice!');
+		this.registerView(SPROUT_VIEW_TYPE, (leaf) => new SproutMapView(leaf, this));
+
+		this.registerHoverLinkSource(SPROUT_VIEW_TYPE, {
+			display: 'Sprout Map',
+			defaultMod: true,
 		});
 
-		// This adds a status bar item to the bottom of the app. Does not work on mobile apps.
-		const statusBarItemEl = this.addStatusBarItem();
-		statusBarItemEl.setText('Status bar text');
+		if (!Platform.isMobile) {
+			this.statusBarEl = this.addStatusBarItem();
+			this.statusBarEl.addClass('sprout-map-statusbar-item', 'is-hidden');
+			this.registerEvent(
+				this.app.workspace.on('active-leaf-change', () => {
+					this.syncActiveStatusBar();
+				}),
+			);
+		}
 
-		// This adds a simple command that can be triggered anywhere
-		this.addCommand({
-			id: 'open-modal-simple',
-			name: 'Open modal (simple)',
-			callback: () => {
-				new SampleModal(this.app).open();
+		this.addRibbonIcon(ICONS.logo, t('cmdToggleMindMap'), () => {
+			void toggleActiveLeafMindMap(this);
+		});
+
+		registerCommands(this);
+
+		// Split view: the map follows the Markdown cursor and highlights the selected topic's line.
+		this.registerEditorExtension(editorLinkExtension({
+			onEditorCursor: (path, line, lineText) => {
+				for (const view of this.mapViewsOf(path)) view.followEditorLine(line, lineText);
 			},
-		});
-		// This adds an editor command that can perform some operation on the current editor instance
-		this.addCommand({
-			id: 'replace-selected',
-			name: 'Replace selected content',
-			editorCallback: (
-				editor: Editor,
-				_ctx: MarkdownView | MarkdownFileInfo,
-			) => {
-				editor.replaceSelection('Sample editor command');
+			onEditorReloaded: (path) => {
+				for (const view of this.mapViewsOf(path)) view.syncLinkedEditor(true);
 			},
-		});
-		// This adds a complex command that can check whether the current state of the app allows execution of the command
-		this.addCommand({
-			id: 'open-modal-complex',
-			name: 'Open modal (complex)',
-			checkCallback: (checking: boolean) => {
-				// Conditions to check
-				const markdownView =
-					this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (markdownView) {
-					// If checking is true, we're simply "checking" if the command can be run.
-					// If checking is false, then we want to actually perform the operation.
-					if (!checking) {
-						new SampleModal(this.app).open();
-					}
+		}));
 
-					// This command will only show up in Command Palette when the check function returns true
-					return true;
-				}
-				return false;
-			},
-		});
-
-		// This adds a settings tab so the user can configure various aspects of the plugin
-		this.addSettingTab(new SampleSettingTab(this.app, this));
-
-		// If the plugin hooks up any global DOM events (on parts of the app that doesn't belong to this plugin)
-		// Using this function will automatically remove the event listener when this plugin is disabled.
-		this.registerDomEvent(activeDocument, 'click', (_evt: MouseEvent) => {
-			new Notice('Click');
-		});
-
-		// When registering intervals, this function will automatically clear the interval when the plugin is disabled.
-		this.registerInterval(
-			window.setInterval(() => console.log('setInterval'), 5 * 60 * 1000),
+		this.registerEvent(
+			this.app.workspace.on('file-menu', (menu, file, _source, leaf) => {
+				if (!(file instanceof TFile) || file.extension !== 'md') return;
+				menu.addItem((item) =>
+					item
+						.setTitle(t('menuOpenMindMap'))
+						.setIcon(ICONS.logo)
+						.onClick(() => {
+							const targetLeaf =
+								leaf && leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path
+									? leaf
+									: this.app.workspace.getLeaf(false);
+							void this.openFileAsMindMap(file, targetLeaf);
+						}),
+				);
+				menu.addItem((item) =>
+					item
+						.setTitle(t('menuOpenBeside'))
+						.setIcon(ICONS.split)
+						.onClick(() => {
+							const splitLeaf = this.app.workspace.getLeaf('split', 'vertical');
+							void this.openFileAsMindMap(file, splitLeaf);
+						}),
+				);
+			}),
 		);
+
+		this.registerEvent(
+			this.app.workspace.on('editor-menu', (menu, _editor, info) => {
+				const file = info.file;
+				if (!file) return;
+				menu.addItem((item) =>
+					item
+						.setTitle(t('menuOpenMindMap'))
+						.setIcon(ICONS.logo)
+						.onClick(() => {
+							const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+							const leaf = mdView?.leaf ?? this.app.workspace.getLeaf(false);
+							void this.openFileAsMindMap(file, leaf);
+						}),
+				);
+			}),
+		);
+
+		this.registerEvent(
+			this.app.vault.on('rename', (file, oldPath) => {
+				const existing = this.settings.noteStyles[oldPath];
+				if (!existing) return;
+				delete this.settings.noteStyles[oldPath];
+				this.settings.noteStyles[file.path] = existing;
+				void this.saveSettings();
+			}),
+		);
+
+		this.registerEvent(
+			this.app.vault.on('delete', (file) => {
+				if (!(file.path in this.settings.noteStyles)) return;
+				delete this.settings.noteStyles[file.path];
+				void this.saveSettings();
+			}),
+		);
+
+		this.addSettingTab(new SproutMapSettingTab(this.app, this));
 	}
 
-	/**
-	 * Called when the plugin is disabled. Anything registered with the
-	 * `register*` helpers is cleaned up automatically.
-	 */
-	onunload() {}
-
-	/**
-	 * Loads the saved settings, filling in a default for every value that
-	 * has not been saved yet.
-	 */
-	async loadSettings() {
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			(await this.loadData()) as Partial<MyPluginSettings>,
-		);
+	mapViewsOf(path: string): SproutMapView[] {
+		return this.app.workspace
+			.getLeavesOfType(SPROUT_VIEW_TYPE)
+			.map((leaf) => leaf.view)
+			.filter((view): view is SproutMapView => view instanceof SproutMapView && view.file?.path === path);
 	}
 
-	/** Saves the current settings to the plugin's `data.json`. */
-	async saveSettings() {
+	getStyleForFile(path: string | undefined): MapStyle {
+		return styleFor(this.settings, path);
+	}
+
+	hasOwnStyle(path: string | undefined): boolean {
+		return hasOwnStyle(this.settings, path);
+	}
+
+	/** Changes how one note's map looks; a null patch returns it to the defaults. */
+	async setStyleForFile(path: string | undefined, patch: Partial<MapStyle> | null, persist = true): Promise<void> {
+		if (!path) return;
+		if (patch) setNoteStyle(this.settings, path, patch);
+		else delete this.settings.noteStyles[path];
+		for (const view of this.mapViewsOf(path)) view.refreshFromSettings();
+		this.syncActiveStatusBar();
+		if (persist) await this.saveSettings();
+	}
+
+	async openFileAsMindMap(file: TFile, leaf: WorkspaceLeaf): Promise<void> {
+		if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) {
+			await leaf.view.save();
+		}
+		await leaf.setViewState({
+			type: SPROUT_VIEW_TYPE,
+			active: true,
+			state: { file: file.path },
+		});
+		await this.app.workspace.revealLeaf(leaf);
+		if (leaf.view instanceof SproutMapView) {
+			leaf.view.focusCanvas();
+		}
+	}
+
+	refreshOpenViews(): void {
+		for (const leaf of this.app.workspace.getLeavesOfType(SPROUT_VIEW_TYPE)) {
+			if (leaf.view instanceof SproutMapView) {
+				leaf.view.refreshFromSettings();
+			}
+		}
+		this.syncActiveStatusBar();
+	}
+
+	syncActiveStatusBar(): void {
+		const el = this.statusBarEl;
+		if (!el) return;
+		const view = this.app.workspace.getActiveViewOfType(SproutMapView);
+		if (!view) {
+			el.empty();
+			el.addClass('is-hidden');
+			return;
+		}
+		el.removeClass('is-hidden');
+		view.renderStatusBar(el);
+	}
+
+	async loadSettings(): Promise<void> {
+		this.settings = loadSettingsData(await this.loadData());
+	}
+
+	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
-	}
-}
-
-/** A modal that shows a short message, opened by the sample commands. */
-class SampleModal extends Modal {
-	onOpen() {
-		const { contentEl } = this;
-		contentEl.setText('Woah!');
-	}
-
-	onClose() {
-		const { contentEl } = this;
-		contentEl.empty();
 	}
 }

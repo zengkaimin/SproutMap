@@ -1,0 +1,177 @@
+import type { NodeStyleId } from '../settings';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function readVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
+	const value = styles.getPropertyValue(name).trim();
+	return value || fallback;
+}
+
+/**
+ * Produces a self-contained SVG string with resolved Obsidian/Pele theme colors
+ * and interactive chrome stripped, suitable for SVG download or PNG rasterization.
+ */
+export function buildStandaloneSvg(
+	svgEl: SVGSVGElement,
+	containerEl: HTMLElement,
+	nodeStyle: NodeStyleId,
+): { svg: string; width: number; height: number } {
+	const styles = getComputedStyle(containerEl);
+	const bg = readVar(styles, '--background-primary', '#ffffff');
+	const bgSec = readVar(styles, '--background-secondary', '#f5f5f5');
+	const fg = readVar(styles, '--text-normal', '#1f1f1f');
+	const muted = readVar(styles, '--text-muted', '#6e6e6e');
+	const faint = readVar(styles, '--text-faint', '#999999');
+	const border = readVar(styles, '--background-modifier-border-hover', '#cccccc');
+	const accent = readVar(styles, '--interactive-accent', '#4c78a8');
+	const font = readVar(styles, '--font-interface', 'sans-serif');
+	const mono = readVar(styles, '--font-monospace', 'monospace');
+
+	const seriesVars: string[] = [];
+	const fallbacks = ['#2f9e66', '#2b7de9', '#e8772e', '#8a5be2', '#1796a8', '#d94c7a', '#c99714', '#5c7c99'];
+	for (let i = 0; i < 8; i++) {
+		const name = `--pele-series-${i + 1}`;
+		seriesVars.push(`${name}: ${readVar(styles, name, fallbacks[i] ?? '#4c78a8')};`);
+	}
+
+	const clone = svgEl.cloneNode(true) as SVGSVGElement;
+	clone.classList.remove('sm-focus-mode');
+	// Never serialize a vault resource path or a signed remote URL. Rasterize only
+	// already loaded, readable thumbnails, without making another network request.
+	const originals = svgEl.querySelectorAll<SVGImageElement>('image.sm-thumbnail');
+	clone.querySelectorAll<SVGImageElement>('image.sm-thumbnail').forEach((image, i) => {
+		image.removeAttribute('href');
+		image.removeAttribute('aria-label');
+		const source = originals.item(i);
+		try {
+			const canvas = svgEl.ownerDocument.createElement('canvas');
+			canvas.width = Math.ceil(source.width.baseVal.value * 2);
+			canvas.height = Math.ceil(source.height.baseVal.value * 2);
+			const context = canvas.getContext('2d');
+			if (!context) return;
+			context.drawImage(source, 0, 0, canvas.width, canvas.height);
+			image.setAttribute('href', canvas.toDataURL('image/png'));
+		} catch {
+			// Cross-origin or undecoded images keep the topic caption and icon.
+			image.remove();
+		}
+	});
+
+	// Strip interactive-only overlays from exported artwork.
+	const stripSelectors = [
+		'rect.sm-ring',
+		'circle.sm-hit-area',
+		'g.sm-add-btn',
+		'g.sm-collapse-btn.sm-is-expanded',
+		'g.sm-note-btn',
+	];
+	for (const sel of stripSelectors) {
+		clone.querySelectorAll(sel).forEach((el) => el.remove());
+	}
+	clone.querySelectorAll('.sm-editing, .sm-dragging, .sm-drop-target, .sm-selected').forEach((el) => {
+		el.classList.remove('sm-editing', 'sm-dragging', 'sm-drop-target', 'sm-selected');
+	});
+
+	const width = Number.parseFloat(clone.getAttribute('width') ?? '800') || 800;
+	const height = Number.parseFloat(clone.getAttribute('height') ?? '500') || 500;
+	clone.setAttribute('xmlns', SVG_NS);
+
+	const doc = svgEl.ownerDocument;
+	const styleEl = doc.createElementNS(SVG_NS, 'style');
+	const leafBgCss =
+		nodeStyle === 'card'
+			? `rect.sm-leaf-bg { fill: ${bg}; stroke: ${border}; stroke-width: 1.2px; }`
+			: `rect.sm-leaf-bg { fill: transparent; stroke: none; }`;
+
+	styleEl.textContent = `
+		svg.pele-mindmap {
+			--pele-bg: ${bg};
+			--pele-fg: ${fg};
+			--pele-muted: ${muted};
+			--pele-line: ${faint};
+			--pele-surface: ${bgSec};
+			--pele-border: ${border};
+			--pele-accent: ${accent};
+			--pele-font: ${font};
+			--pele-font-mono: ${mono};
+			${seriesVars.join('\n\t\t\t')}
+			font-family: ${font};
+		}
+		.pele-edges { stroke-linecap: round; stroke-linejoin: round; }
+		.pele-edge { stroke-width: 1.6px; stroke-opacity: 0.85; }
+		.pele-edge.sm-edge-primary { stroke-width: 2.1px; stroke-opacity: 0.92; }
+		.pele-edge.sm-edge-deep { stroke-width: 1.35px; stroke-opacity: 0.78; }
+		.pele-edge.sm-edge-tapered { stroke-width: 0; fill-opacity: 0.86; }
+		.pele-edge.sm-edge-tapered.sm-edge-primary { fill-opacity: 0.92; }
+		g.pele-root > rect { fill: ${bg}; stroke: ${border}; stroke-width: 1.5px; }
+		g.pele-root .pele-label { font-weight: 650; }
+		g.pele-shape-branch > rect { fill-opacity: 0.16; stroke-width: 1.4px; stroke-opacity: 0.78; }
+		g.sm-depth-1 .pele-label { font-weight: 560; }
+		${leafBgCss}
+		line.sm-underline { stroke-width: 1.8px; stroke-linecap: round; stroke-opacity: 0.78; }
+		g.sm-task-cancelled .pele-label { opacity: 0.6; }
+		g.sm-task-done .pele-label, g.sm-task-done .sm-inline:not(.sm-tag) text { opacity: 0.56; text-decoration: line-through; }
+		g.sm-task-done .sm-tag { opacity: 0.56; }
+		rect.sm-tag-chip { fill: currentColor; fill-opacity: 0.14; }
+		g.sm-empty .pele-label { fill: ${faint}; font-style: italic; }
+		.pele-math { color: ${fg}; }
+		g.sm-collapse-btn.sm-is-collapsed > rect { fill: ${bg}; stroke: currentColor; stroke-width: 1.5px; }
+		g.sm-collapse-btn.sm-is-collapsed > text { fill: currentColor; font-size: 10px; font-weight: 650; }
+	`;
+
+	const bgRect = doc.createElementNS(SVG_NS, 'rect');
+	bgRect.setAttribute('x', '0');
+	bgRect.setAttribute('y', '0');
+	bgRect.setAttribute('width', String(width));
+	bgRect.setAttribute('height', String(height));
+	bgRect.setAttribute('fill', bg);
+
+	clone.insertBefore(bgRect, clone.firstChild);
+	clone.insertBefore(styleEl, clone.firstChild);
+
+	return {
+		svg: new XMLSerializer().serializeToString(clone),
+		width,
+		height,
+	};
+}
+
+/** Rasterizes a standalone SVG string to a high-DPI PNG Blob. */
+export async function svgToPngBlob(svgString: string, width: number, height: number, scale = 2): Promise<Blob> {
+	const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgString)}`;
+	const img = new Image();
+	await new Promise<void>((resolve, reject) => {
+		img.onload = () => resolve();
+		img.onerror = () => reject(new Error('Failed to render SVG to image.'));
+		img.src = dataUrl;
+	});
+
+	const canvas = createEl('canvas');
+	canvas.width = Math.max(1, Math.round(width * scale));
+	canvas.height = Math.max(1, Math.round(height * scale));
+	const ctx = canvas.getContext('2d');
+	if (!ctx) throw new Error('Canvas 2D context unavailable.');
+	ctx.scale(scale, scale);
+	ctx.drawImage(img, 0, 0, width, height);
+
+	return new Promise<Blob>((resolve, reject) => {
+		canvas.toBlob((blob) => {
+			if (blob) resolve(blob);
+			else reject(new Error('PNG encoding failed.'));
+		}, 'image/png');
+	});
+}
+
+export function triggerFileDownload(blob: Blob, filename: string): void {
+	const url = URL.createObjectURL(blob);
+	const a = createEl('a');
+	a.href = url;
+	a.download = filename;
+	a.click();
+	window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function copyPngBlobToClipboard(blob: Blob): Promise<void> {
+	const item = new ClipboardItem({ 'image/png': blob });
+	await navigator.clipboard.write([item]);
+}

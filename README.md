@@ -1,108 +1,76 @@
-# Obsidian Sample Plugin
+# <img src="brand/sprout-map.svg" width="32" height="32" alt=""> Sprout Map
 
-This is a sample plugin for Obsidian (https://obsidian.md).
+MindNode-style mind maps for Obsidian — rendered directly from standard Markdown multi-level lists using [Pele](https://pele.run), with live two-way sync and zero extra file formats.
 
-This project uses TypeScript to provide type checking and documentation.
-The repo depends on the latest plugin API (obsidian.d.ts) in TypeScript Definition format, which contains TSDoc comments describing what it does.
+## Features
 
-This sample plugin demonstrates some of the basic functionality the plugin API can do.
+- **Zero extra formats**: Works directly on regular `.md` files. Frontmatter, headings, paragraphs, code blocks, continuation notes, ordered lists, and task checkboxes (`- [ ]` / `- [x]`) are preserved verbatim.
+- **Live two-way sync**: Built on Obsidian's native `TextFileView`. Switch any note between Markdown and Sprout Map in one click, or open both side by side for instant real-time syncing.
+- **Linked split view**: With the note open beside its mind map in an editing mode (Source or Live Preview), selecting a topic highlights and scrolls to its line, and moving the Markdown cursor selects the matching topic. Reading view shows no link because it has no cursor.
+- **Pele mindmap engine**: Fast, lightweight, themeable SVG rendering with **6 automatic layouts** (**Balanced**, **Right tree**, **Left tree**, **Vertical top-down**, **Compact outline**, **Radial 360°**), curved or elbow branches, three visual style presets (**Organic underline**, **Soft pill**, **Crisp card**), and four light/dark palettes (**Sprout**, **MindNode classic**, **Nordic**, **Monochrome**).
+- **Map style panel**: Select the brush button in the map toolbar to style the current note, like MindNode's style inspector.
+  - **Style**: topic look, font size and max topic width
+  - **Layout**: layout, spacing (**Compact**, **Normal**, **Loose**), branch type (**Curved**, **Elbow**) and branch width (**Even**, **Tapered**)
+  - **Theme**: palette
+  - Changes apply to that note only and are saved in the plugin's `data.json`, never in the Markdown. **Use defaults** returns the note to the defaults set in **Settings → Sprout Map**. Exports use the note's style. On phones the panel opens as a bottom sheet.
+- **Smooth MindNode interactions**:
+  - Spatial arrow-key navigation (`←` `→` `↑` `↓`) that respects left and right branches
+  - Direct type-to-edit (including CJK IME), click-selected-node to edit, `Tab` for child, `Enter` for sibling, `Shift+Enter` for sibling above
+  - **Find in map** (`⌘/Ctrl + F` or the toolbar search button): highlights every matching topic, `Enter` / `Shift + Enter` step through matches and unfold their branches, `Esc` closes
+  - **Focus Mode** (`⌘/Ctrl + Shift + F`, `Esc` to exit): dims unrelated branches so only the active path and subtree stand out
+  - **Topic Notes** (`⌘/Ctrl + Shift + N` or `Alt + Enter`, or click the small note mark at a topic's top-right corner): floating popover editing standard Markdown indented continuation lines
+  - **Task Progress Rings**: parent topics automatically display a circular completion progress ring aggregated from descendant `- [ ]` / `- [x]` tasks
+  - **Visual Tags & Tag Highlight Mode**: parses standard `#tag` syntax (including nested & CJK tags), renders colored tag dots on nodes + a top-left Tag Bar, and lets you spotlight matching branches with one click
+  - **LaTeX Math**: renders inline `$...$` and `$$...$$` formulas inside topics via Pele + Obsidian's built-in MathJax
+  - **Image Embed Preview**: detects `![[image.png]]` and Markdown image embeds with a clean icon and floating preview popover
+  - **Share & Export**: copy mind map as high-DPI PNG image, export standalone themed PNG or SVG, or copy Markdown lists. On desktop the export downloads the file. On phones and tablets it opens the system share sheet (save to Photos or Files, or send to another app); where sharing isn't available, the image is saved to your vault's attachment folder and the notice shows the path.
+  - **Keyboard Shortcuts Cheat Sheet** (`?`, the **Shortcuts** chip in the bottom-left corner, or **More**): responsive 2-column bilingual guide with mechanical `<kbd>` keycaps. Hover the chip to peek at the most used keys.
+  - **Desktop Status Bar Telemetry**: displays live topic count, task completion count, and active layout in Obsidian's native footer
+  - **Localized UI**: English, Simplified Chinese and Traditional Chinese, following Obsidian's language setting (other languages use English). Shortcut hints show `⌘` symbols on macOS and iPadOS and `Ctrl+…` on Windows and Linux. **Create new mind map** writes its starter topics in the same language.
+  - On desktop, drag a topic onto another to reparent it. Use `Alt + ↑ / ↓` to reorder siblings.
+  - On touch screens, drag the background or an unselected topic to pan. Pinch to zoom and keep moving with one finger. To reparent a branch, tap to select it first, then drag it onto its new parent.
+  - **Toolbar**: Find, Undo, a zoom menu (zoom in, zoom out, fit to view, actual size), Focus, one button that collapses or expands all branches, Map style, Share and **More**. As the pane narrows, lower-priority tools move into **More**. On phones the header keeps Find, Undo, Map style and **More**, and the bottom **More** menu acts on the selected topic.
+  - MindNode-style branch controls that stay out of the way: hovering or selecting a topic shows a small dot, in the branch color, where its child branches start. Click it to collapse; a collapsed topic shows an outlined count of hidden topics. The selected topic gets a **+** at the end of a short faded branch to add a child.
+  - Delete a topic with `⌫` / `Delete`, the context menu, a long press, or **Delete** in the phone action bar. The central topic can't be deleted.
+  - One-click task checkbox toggle (`⌘/Ctrl + Enter` or click checkbox), collapse/expand (`⌘/Ctrl + .` or `/`), and full undo/redo (`⌘/Ctrl + Z`)
+  - Copy/cut/paste branches as clean Markdown lists (`⌘/Ctrl + C / X / V`)
+  - Native `[[wikilink]]` hover previews and `⌘/Ctrl + Click` navigation
+  - Trackpad pan & pinch-to-zoom, zoom controls, fit to view (`⌘/Ctrl + 0`)
 
-- Adds a ribbon icon, which shows a Notice when clicked.
-- Adds a command "Open modal (simple)" which opens a Modal.
-- Adds a plugin setting tab to the settings page.
-- Registers a global click event and outputs a Notice on click.
-- Registers a global interval which logs 'setInterval' to the console.
+## Commands & Entry Points
 
-## First time developing plugins?
+- **Ribbon button** (custom Sprout Map duotone icon): Toggle the active note between Markdown and Sprout Map
+- **View header or pane menu**: Switch to Markdown or open Markdown beside the mind map
+- **File / Editor context menu**: **Open as mind map**, **Open mind map beside**
+- **Command palette**:
+  - `Sprout Map: Toggle mind map view`
+  - `Sprout Map: Open mind map beside active note`
+  - `Sprout Map: Create new mind map`
+  - `Sprout Map: Copy mind map as Markdown`
+  - `Sprout Map: Copy mind map as image`
+  - `Sprout Map: Export mind map as PNG`
+  - `Sprout Map: Export mind map as SVG`
+  - `Sprout Map: Toggle focus mode`
+  - `Sprout Map: Cycle mind map layout`
+  - `Sprout Map: Edit topic note`
+  - `Sprout Map: Find in mind map`
+  - `Sprout Map: Fit mind map to view`
+  - `Sprout Map: Open keyboard shortcuts`
+  - `Sprout Map: Switch mind map to Markdown`
 
-Quick starting guide for new plugin devs:
+## Development & Installation
 
-- Check if [someone already developed a plugin for what you want](https://obsidian.md/plugins)! There might be an existing plugin similar enough that you can partner up with.
-- Make a copy of this repo as a template with the "Use this template" button (login to GitHub if you don't see it).
-- Clone your repo to a local development folder. For convenience, you can place this folder in your `.obsidian/plugins/your-plugin-name` folder.
-- Install NodeJS, then run `npm i` in the command line under your repo folder.
-- Run `npm run dev` to compile your plugin from `src/main.ts` to `main.js`.
-- Make changes to `src/main.ts` (or create new `.ts` files). Those changes should be automatically compiled into `main.js`.
-- Reload Obsidian to load the new version of your plugin.
-- Enable plugin in settings window.
-- For updates to the Obsidian API run `npm update` in the command line under your repo folder.
-
-## Releasing new releases
-
-- Update your `manifest.json` with your new version number, such as `1.0.1`, and the minimum Obsidian version required for your latest release.
-- Update your `versions.json` file with `"new-plugin-version": "minimum-obsidian-version"` so older versions of Obsidian can download an older version of your plugin that's compatible.
-- Create new GitHub release using your new version number as the "Tag version". Use the exact version number, don't include a prefix `v`. See here for an example: https://github.com/obsidianmd/obsidian-sample-plugin/releases
-- Upload the files `manifest.json`, `main.js`, `styles.css` as binary attachments. Note: The manifest.json file must be in two places, first the root path of your repository and also in the release.
-- Publish the release.
-
-> You can simplify the version bump process by running `npm version patch`, `npm version minor` or `npm version major` after updating `minAppVersion` manually in `manifest.json`.
-> The command will bump version in `manifest.json` and `package.json`, and add the entry for the new version to `versions.json`
-
-## Adding your plugin to the community plugin list
-
-- Check the [plugin guidelines](https://docs.obsidian.md/Plugins/Releasing/Plugin+guidelines).
-- Publish an initial version.
-- Make sure you have a `README.md` file in the root of your repo.
-- Make a pull request at https://github.com/obsidianmd/obsidian-releases to add your plugin.
-
-## How to use
-
-- Clone this repo.
-- Make sure your NodeJS is at least v18 (`node --version`).
-- `npm i` to install dependencies.
-- `npm run dev` to start compilation in watch mode.
-
-## Manually installing the plugin
-
-- Copy over `main.js`, `styles.css`, `manifest.json` to your vault `VaultFolder/.obsidian/plugins/your-plugin-id/`.
-
-## Improve code quality with eslint
-
-- [ESLint](https://eslint.org/) is a tool that analyzes your code to quickly find problems. You can run ESLint against your plugin to find common bugs and ways to improve your code.
-- This project already has eslint preconfigured, you can invoke a check by running`npm run lint`
-- Together with a custom eslint [plugin](https://github.com/obsidianmd/eslint-plugin) for Obsidan specific code guidelines.
-- A GitHub action is preconfigured to automatically lint every commit on all branches.
-
-## Document your code with TSDoc
-
-- The sample code documents its classes, functions and settings with [TSDoc](https://tsdoc.org/) comments (`/** ... */`).
-- Your editor shows these comments when you hover over a name or pick it from autocomplete, the same way it shows the documentation in `obsidian.d.ts`.
-- You can document your own code the same way if you like. It is optional, and most helpful where a name alone does not explain what something does.
-
-## Funding URL
-
-You can include funding URLs where people who use your plugin can financially support it.
-
-The simple way is to set the `fundingUrl` field to your link in your `manifest.json` file:
-
-```json
-{
-	"fundingUrl": "https://buymeacoffee.com"
-}
+```bash
+npm install
+npm run build
+npm run lint
+npm test
 ```
 
-If you have multiple URLs, you can also do:
+Copy `main.js`, `manifest.json`, and `styles.css` into:
 
-```json
-{
-	"fundingUrl": {
-		"Buy Me a Coffee": "https://buymeacoffee.com",
-		"GitHub Sponsor": "https://github.com/sponsors",
-		"Patreon": "https://www.patreon.com/"
-	}
-}
+```text
+<YourVault>/.obsidian/plugins/sprout-map/
 ```
 
-## API Documentation
-
-See https://docs.obsidian.md
-
-## Contributing to this sample plugin
-
-Only collaborators can open pull requests in this repository. To propose a change:
-
-1. Fork the repository and commit the change on a branch in your fork.
-2. [Open an issue](https://github.com/obsidianmd/obsidian-sample-plugin/issues/new) that explains the change and why it is needed, and links your branch or commit.
-3. A maintainer reviews the proposal and, if it is accepted, lands the change.
-
-If you created your plugin from this template, remove this section from your README.
+Then reload Obsidian and enable **Sprout Map** in **Settings → Community plugins**.

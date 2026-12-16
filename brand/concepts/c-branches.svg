@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="#000">
+  <title>Sprout Map — C</title>
+  <circle cx="51" cy="128" r="35"/>
+  <path d="M23 68C79 65 85 16 152 16H239C239 55 209 80 167 80H96C59 80 39 77 23 68Z M108 104H215a24 24 0 0 1 0 48H108Z M23 188C79 191 85 240 152 240H239C239 201 209 176 167 176H96C59 176 39 179 23 188Z"/>
+</svg>

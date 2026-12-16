@@ -1,0 +1,130 @@
+import { extractTags, tagColorIndex } from './inline';
+import { createNode } from './parse';
+import { headingLevel } from './sections';
+import { MapNode } from './types';
+
+/** Nodes from the root down to the node with `id`, or `null`. */
+export function pathTo(root: MapNode, id: string): MapNode[] | null {
+	if (root.id === id) return [root];
+	for (const child of root.children) {
+		const p = pathTo(child, id);
+		if (p) return [root, ...p];
+	}
+	return null;
+}
+
+export function findNode(root: MapNode, id: string): MapNode | null {
+	const p = pathTo(root, id);
+	return p ? (p[p.length - 1] ?? null) : null;
+}
+
+export function parentOf(root: MapNode, id: string): MapNode | null {
+	const p = pathTo(root, id);
+	return p && p.length >= 2 ? (p[p.length - 2] ?? null) : null;
+}
+
+export function countDescendants(node: MapNode): number {
+	let n = 0;
+	for (const c of node.children) n += 1 + countDescendants(c);
+	return n;
+}
+
+export interface TaskProgress {
+	done: number;
+	total: number;
+}
+
+export function taskState(task: string | null): 'none' | 'open' | 'done' | 'cancelled' | 'custom' {
+	if (task === null) return 'none';
+	if (task === ' ') return 'open';
+	if (task === 'x' || task === 'X') return 'done';
+	return task === '-' ? 'cancelled' : 'custom';
+}
+
+/** Counts completed and total descendant tasks (`- [ ]` / `- [x]`) under `node`. */
+export function descendantTaskStats(node: MapNode): TaskProgress {
+	let done = 0;
+	let total = 0;
+	const visit = (n: MapNode) => {
+		for (const c of n.children) {
+			const state = taskState(c.task);
+			if (state !== 'none' && state !== 'cancelled') {
+				total += 1;
+				if (state === 'done') done += 1;
+			}
+			visit(c);
+		}
+	};
+	visit(node);
+	return { done, total };
+}
+
+export interface TagSummary {
+	tag: string;
+	count: number;
+	colorIndex: number;
+}
+
+/** Collects all unique `#tag` occurrences across the tree with counts. */
+export function collectMapTags(root: MapNode): TagSummary[] {
+	const map = new Map<string, TagSummary>();
+	walk(root, (n) => {
+		for (const tag of extractTags(n.text)) {
+			const key = tag.toLowerCase();
+			const existing = map.get(key);
+			if (existing) {
+				existing.count += 1;
+			} else {
+				map.set(key, { tag, count: 1, colorIndex: tagColorIndex(tag) });
+			}
+		}
+	});
+	return Array.from(map.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+export function contains(ancestor: MapNode, id: string): boolean {
+	return pathTo(ancestor, id) !== null;
+}
+
+export function walk(node: MapNode, fn: (n: MapNode, depth: number) => void, depth = 0): void {
+	fn(node, depth);
+	for (const c of node.children) walk(c, fn, depth + 1);
+}
+
+export function cloneTree(node: MapNode): MapNode {
+	return { ...node, notes: [...node.notes], children: node.children.map(cloneTree) };
+}
+
+/** Copy with fresh ids, for pasting. */
+export function cloneFresh(node: MapNode): MapNode {
+	return createNode({
+		section: node.section,
+		sourceNotes: node.sourceNotes,
+		text: node.text,
+		marker: node.marker,
+		task: node.task,
+		notes: [...node.notes],
+		blankBefore: false,
+		children: node.children.map(cloneFresh),
+	});
+}
+
+/** A new empty node that follows the list style of `like`. */
+export function siblingLike(like: MapNode | undefined): MapNode {
+	if (!like) return createNode();
+	const ordered = /^\d{1,9}([.)])$/.exec(like.marker);
+	return createNode({
+		marker: ordered ? `1${ordered[1] ?? '.'}` : like.marker,
+		task: like.task !== null ? ' ' : null,
+		blankBefore: like.blankBefore,
+	});
+}
+
+/** Keeps a sibling group consistently tight or loose after a move. */
+export function fixBlankBefore(nodes: MapNode[]): void {
+	if (nodes.some(headingLevel)) return;
+	const first = nodes[0];
+	const loose = nodes.slice(1).some((n) => n.blankBefore);
+	if (first) first.blankBefore = false;
+	if (loose) for (const n of nodes.slice(1)) n.blankBefore = true;
+}
