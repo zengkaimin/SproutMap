@@ -41,6 +41,29 @@ export function taskState(task: string | null): 'none' | 'open' | 'done' | 'canc
 	return task === '-' ? 'cancelled' : 'custom';
 }
 
+export interface SubtreeStats extends TaskProgress {
+	count: number;
+}
+
+/** One post-order pass, including descendants hidden behind collapsed topics. Excludes self. */
+export function indexSubtrees(root: MapNode): Map<string, SubtreeStats> {
+	const index = new Map<string, SubtreeStats>();
+	const visit = (node: MapNode): SubtreeStats => {
+		const stats = { count: 0, done: 0, total: 0 };
+		for (const child of node.children) {
+			const sub = visit(child);
+			const state = taskState(child.task);
+			stats.count += sub.count + 1;
+			stats.total += sub.total + Number(state !== 'none' && state !== 'cancelled');
+			stats.done += sub.done + Number(state === 'done');
+		}
+		index.set(node.id, stats);
+		return stats;
+	};
+	visit(root);
+	return index;
+}
+
 /** Counts completed and total descendant tasks (`- [ ]` / `- [x]`) under `node`. */
 export function descendantTaskStats(node: MapNode): TaskProgress {
 	let done = 0;

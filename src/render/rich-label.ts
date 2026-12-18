@@ -1,3 +1,5 @@
+import type { LabelWidths } from './label-widths';
+import { clipLabel, wrapLabel } from './text-fit';
 import type { MathResolver } from 'pele/core';
 import { t } from '../i18n';
 import { previewPart, type QueueExcerpt } from './block-preview';
@@ -27,13 +29,11 @@ function append(group: SVGGElement, name: 'rect' | 'text' | 'image', attrs: Reco
  */
 export class RichLabels {
 	private readonly parts = new Map<string, Part>();
-	private canvas?: CanvasRenderingContext2D | null;
 
 	constructor(
-		private doc: Document,
+		private widths: LabelWidths,
 		private prefix: string,
 		private size: number,
-		private family: string,
 		private maxWidth: number,
 		private math?: MathResolver,
 		private refs?: ReadonlyMap<string, string>,
@@ -93,7 +93,7 @@ export class RichLabels {
 		const quote = opening ?? (node.section?.tail.length ? quoteSummary(node.section.tail) : null);
 		if (quote && (quote.title || quote.body)) {
 			const font = Math.max(11, this.size - 2);
-			const rows = [quote.title, quote.body].filter(Boolean).map((value) => this.clip(value, font));
+			const rows = [quote.title, quote.body].filter(Boolean).map((value) => clipLabel(value, this.maxWidth - 46, text => this.measure(text, font)));
 			const width = Math.ceil(Math.max(...rows.map((value) => this.measure(value, font))) + 20);
 			const height = rows.length * (font + 4) + 4;
 			label += '\n' + this.token({ width, height, draw: (g) => {
@@ -117,35 +117,31 @@ export class RichLabels {
 	}
 
 	private measure(text: string, font: number, mono = false, format?: InlineFormat): number {
-		if (this.canvas === undefined) this.canvas = this.doc.createElement('canvas').getContext('2d');
-		if (!this.canvas) return text.length * font;
-		this.canvas.font = `${format?.italic ? 'italic ' : ''}${format?.bold ? 700 : 500} ${font}px ${mono ? 'monospace' : this.family}`;
-		return this.canvas.measureText(text).width;
-	}
-
-	private clip(value: string, font: number): string {
-		const chars = Array.from(value.slice(0, 100));
-		while (chars.length && this.measure(chars.join(''), font) > this.maxWidth - 46) chars.pop();
-		const result = chars.join('');
-		return result === value ? value : result + '…';
+		return this.widths.inline(text, font, mono, format?.bold, format?.italic);
 	}
 
 	private tagChip(text: string): string {
 		const font = Math.max(11, this.size - 2);
 		const height = this.size + 3;
-		const width = Math.ceil(this.measure(text, font)) + 12;
+		const short = clipLabel(text, this.maxWidth - 32, value => this.measure(value, font));
+		const width = Math.ceil(this.measure(short, font)) + 12;
 		const color = `var(--pele-series-${tagColorIndex(text.slice(1)) + 1})`;
 		return this.token({ width, height, draw: (g) => {
 			g.setAttribute('class', 'sm-inline sm-tag');
 			g.setAttribute('data-action', 'highlight-tag');
 			g.setAttribute('data-tag', text.slice(1));
+			if (short !== text) {
+				const title = g.ownerDocument.createElementNS(NS, 'title');
+				title.textContent = text;
+				g.appendChild(title);
+			}
 			g.setAttribute('color', color);
 			append(g, 'rect', { class: 'sm-tag-chip', x: 1, width: width - 2, height, rx: height / 2 });
 			const label = append(g, 'text', {
 				x: width / 2, y: height / 2 + font * 0.35, 'font-size': font, 'font-weight': 500,
 				'text-anchor': 'middle', fill: 'currentColor',
 			});
-			label.textContent = text;
+			label.textContent = short;
 		} });
 	}
 
@@ -155,20 +151,10 @@ export class RichLabels {
 		const inset = mono || format.mark ? 4 : 0;
 		const font = mono ? this.size - 1 : this.size;
 		const height = this.size + 5;
-		const chunks: string[] = [];
-		const fullWidth = this.measure(text, font, mono, format);
-		if (fullWidth <= this.maxWidth - 20) chunks.push(text);
-		else {
-			let chunk = '';
-			for (const char of text) {
-				if (chunk && this.measure(chunk + char, font, mono, format) > this.maxWidth - 20) {
-					chunks.push(chunk);
-					chunk = '';
-				}
-				chunk += char;
-			}
-			chunks.push(chunk);
-		}
+		const measure = (value: string) => this.measure(value, font, mono, format);
+		const fullWidth = measure(text);
+		const limit = this.maxWidth - 20;
+		const chunks = fullWidth <= limit ? [text] : wrapLabel(text, limit, measure);
 		return chunks.map((value) => {
 			const width = Math.ceil(value === text ? fullWidth : this.measure(value, font, mono, format)) + inset * 2;
 			return this.token({ width, height, draw: (g) => {

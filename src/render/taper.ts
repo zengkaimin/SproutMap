@@ -110,7 +110,8 @@ export function buildProgressIconSvg(done: number, total: number): string {
 		);
 	}
 
-	const ring = '<circle cx="12" cy="12" r="8.5" stroke-width="1.9"/>';
+	// Keep the same SVG bounds as the completed state so toggles preserve edge endpoints.
+	const ring = '<circle cx="12" cy="12" r="9" stroke-width="1.9"/>';
 	if (clamped === 0) return ring;
 
 	const ratio = clamped / safeTotal;

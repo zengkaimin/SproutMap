@@ -191,6 +191,10 @@ test('progress ring SVG covers 0%, partial, and 100% states', () => {
 	const complete = buildProgressIconSvg(3, 3);
 	assert.ok(complete.includes('fill="currentColor"'));
 	assert.ok(complete.includes('<path'));
+	const bounds = (svg: string) => svg.match(/<circle cx="[^"]+" cy="[^"]+" r="[^"]+"/)?.[0];
+	assert.ok(bounds(empty));
+	assert.equal(bounds(empty), bounds(partial));
+	assert.equal(bounds(empty), bounds(complete));
 });
 
 test('note normalization and Markdown continuation round-trip', () => {

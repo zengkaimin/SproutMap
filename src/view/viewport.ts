@@ -1,3 +1,5 @@
+export type OverviewState = 'hidden' | 'icon' | 'lost';
+
 export interface ViewportState {
 	tx: number;
 	ty: number;
@@ -12,7 +14,7 @@ export class ViewportController {
 	tx = 0;
 	ty = 0;
 	scale = 1;
-	readonly minScale = 0.2;
+	private minScale = 0.2;
 	readonly maxScale = 3.0;
 
 	private panning = false;
@@ -27,6 +29,7 @@ export class ViewportController {
 	private pinchMidSvgY = 0;
 	private size: Pick<DOMRect, 'width' | 'height'> | null = null;
 	private animateTimer: number | null = null;
+	private overview = false;
 
 	constructor(viewportEl: HTMLElement, stageEl: HTMLElement, onChange: (state: ViewportState) => void) {
 		this.viewportEl = viewportEl;
@@ -47,6 +50,12 @@ export class ViewportController {
 			this.animateTimer = null;
 			this.stageEl.removeClass('sm-animating');
 		}
+		// A small dead band prevents flicker around the overview threshold during a pinch.
+		const overview = this.scale < (this.overview ? 0.48 : 0.4);
+		if (overview !== this.overview) {
+			this.overview = overview;
+			this.stageEl.toggleClass('sm-overview', overview);
+		}
 		this.stageEl.setCssProps({
 			'--sm-tx': `${this.tx}px`,
 			'--sm-ty': `${this.ty}px`,
@@ -55,14 +64,39 @@ export class ViewportController {
 		this.onChange({ tx: this.tx, ty: this.ty, scale: this.scale });
 	}
 
-	fit(svgWidth: number, svgHeight: number, animate = false): void {
+	private fitScale(rect: Pick<DOMRect, 'width' | 'height'>, width: number, height: number): number {
+		const margin = Math.min(48, rect.width * 0.06, rect.height * 0.08);
+		return Math.min((rect.width - margin * 2) / width, (rect.height - margin * 2) / height, 1.12);
+	}
+
+	/** Use cached dimensions during gestures. Small finger movements should not flash the button. */
+	isFitted(width: number, height: number, tolerance = 8): boolean {
+		const rect = this.size;
+		if (!rect || width <= 0 || height <= 0) return false;
+		const delta = Math.abs(this.scale - this.fitScale(rect, width, height));
+		return delta * Math.max(width, height) <= tolerance &&
+			Math.abs(this.tx + (width * this.scale - rect.width) / 2) <= tolerance &&
+			Math.abs(this.ty + (height * this.scale - rect.height) / 2) <= tolerance;
+	}
+
+	/** Separate entry and exit thresholds keep the control steady while pinching near full extent. */
+	overviewState(width: number, height: number, previous: OverviewState): OverviewState {
+		const rect = this.size;
+		if (!rect || this.isFitted(width, height, previous === 'hidden' ? 12 : 4)) return 'hidden';
+		// Use the trailing edges, so a very thin map in the middle of the screen still counts as visible.
+		const edgeX = Math.min(rect.width - this.tx, this.tx + width * this.scale);
+		const edgeY = Math.min(rect.height - this.ty, this.ty + height * this.scale);
+		return Math.min(edgeX, edgeY) <= (previous === 'lost' ? 24 : 8) ? 'lost' : 'icon';
+	}
+
+	fit(svgWidth: number, svgHeight: number, animate = false, initial = false): void {
 		const rect = this.viewportEl.getBoundingClientRect();
 		if (rect.width <= 0 || rect.height <= 0 || svgWidth <= 0 || svgHeight <= 0) return;
-		const margin = Math.min(48, rect.width * 0.06, rect.height * 0.08);
-		const availW = rect.width - margin * 2;
-		const availH = rect.height - margin * 2;
-		const fitScale = Math.min(availW / svgWidth, availH / svgHeight, 1.12);
-		this.scale = this.clampScale(fitScale);
+		this.setSize(rect);
+		const scale = this.fitScale(rect, svgWidth, svgHeight);
+		// Keep the normal opening floor. An explicit overview may need to go below 20%.
+		this.minScale = initial ? 0.2 : Math.min(0.2, scale);
+		this.scale = this.clampScale(scale);
 		this.tx = (rect.width - svgWidth * this.scale) / 2;
 		this.ty = (rect.height - svgHeight * this.scale) / 2;
 		this.apply(animate);
@@ -71,6 +105,8 @@ export class ViewportController {
 	centerOn(svgX: number, svgY: number, animate = true): void {
 		const rect = this.viewportEl.getBoundingClientRect();
 		if (rect.width <= 0 || rect.height <= 0) return;
+		// The header or keyboard may have resized the pane before the observer runs.
+		this.setSize(rect);
 		this.tx = rect.width / 2 - svgX * this.scale;
 		this.ty = rect.height / 2 - svgY * this.scale;
 		this.apply(animate);
@@ -103,13 +139,17 @@ export class ViewportController {
 		this.apply(animate);
 	}
 
-	/** Places the target node in the upper third of the viewport so mobile soft keyboards don't cover it. */
-	centerInUpperHalf(svgX: number, svgY: number, animate = false): void {
+	/** Keep the edited topic in view as the keyboard and input area resize the canvas. */
+	keepEditingTopicVisible(svgX: number, svgY: number, width: number, height: number): void {
 		const rect = this.size ?? this.viewportEl.getBoundingClientRect();
 		if (rect.width <= 0 || rect.height <= 0) return;
-		this.tx = rect.width / 2 - svgX * this.scale;
-		this.ty = Math.min(rect.height / 2, Math.max(80, rect.height * 0.32)) - svgY * this.scale;
-		this.apply(animate);
+		const current = this.svgToViewport(svgX, svgY);
+		const place = (position: number, size: number, extent: number) => {
+			const margin = Math.min(size / 2, Math.max(size * 0.2, extent * this.scale / 2 + 20));
+			return Math.max(margin, Math.min(size - margin, position));
+		};
+		const x = place(current.x, rect.width, width), y = place(current.y, rect.height, height);
+		if (x !== current.x || y !== current.y) this.panBy(x - current.x, y - current.y, false);
 	}
 
 	get hasPointers(): boolean {
@@ -130,7 +170,7 @@ export class ViewportController {
 		if (size.width <= 0 || size.height <= 0) return;
 		const previous = this.size;
 		this.size = size;
-		if (!previous || !keepCenter) return;
+		if (!previous || !keepCenter || (size.width === previous.width && size.height === previous.height)) return;
 		// Preserve the same point in the map when rotating the device or resizing a split.
 		this.tx += (size.width - previous.width) / 2;
 		this.ty += (size.height - previous.height) / 2;
@@ -183,7 +223,7 @@ export class ViewportController {
 
 	zoomAt(localX: number, localY: number, targetScale: number, animate = false): void {
 		const next = this.clampScale(targetScale);
-		if (Math.abs(next - this.scale) < 0.0001) return;
+		if (Math.abs(next - this.scale) < this.scale * 0.0001) return;
 		const svgX = (localX - this.tx) / this.scale;
 		const svgY = (localY - this.ty) / this.scale;
 		this.scale = next;
@@ -208,8 +248,22 @@ export class ViewportController {
 		};
 	}
 
+	/** A new gesture starts at the visible transform, even halfway through a return animation. */
+	private interruptAnimation(): void {
+		if (this.animateTimer === null) return;
+		const transform = this.stageEl.win.getComputedStyle(this.stageEl).transform;
+		if (transform !== 'none') {
+			const matrix = new DOMMatrixReadOnly(transform);
+			this.tx = matrix.m41;
+			this.ty = matrix.m42;
+			this.scale = matrix.a;
+		}
+		this.apply(false);
+	}
+
 	handleWheel(evt: WheelEvent): void {
 		evt.preventDefault();
+		this.interruptAnimation();
 		const rect = this.viewportEl.getBoundingClientRect();
 		const localX = evt.clientX - rect.left;
 		const localY = evt.clientY - rect.top;
@@ -230,6 +284,7 @@ export class ViewportController {
 
 	startPan(evt: PointerEvent, x = evt.clientX, y = evt.clientY): void {
 		if (this.activePointers.size >= 2) return;
+		this.interruptAnimation();
 		this.activePointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
 
 		if (this.activePointers.size === 2) {
@@ -304,6 +359,7 @@ export class ViewportController {
 	}
 
 	private beginPinch(): void {
+		this.interruptAnimation();
 		const pts = Array.from(this.activePointers.values());
 		const a = pts[0];
 		const b = pts[1];

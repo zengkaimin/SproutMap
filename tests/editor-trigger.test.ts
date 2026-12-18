@@ -10,6 +10,8 @@ class FakeEl {
 	isConnected = true;
 	focused = false;
 	selected = false;
+	disabled = false;
+	setAttribute(name: string, value: string): void { this.props[name] = value; }
 	children: FakeEl[] = [];
 	listeners = new Map<string, ((evt: unknown) => void)[]>();
 	props: Record<string, string> = {};
@@ -99,6 +101,86 @@ function installWindowTimers() {
 		},
 	};
 }
+
+test('mobile entry reuses the focused textarea, respects composition and handles soft keyboard Done', () => {
+	installWindowTimers();
+	const host = new FakeEl('div');
+	const actions = new FakeEl('div');
+	const editor = new TopicEditorOverlay(host as unknown as HTMLElement);
+	const commits: string[] = [];
+	function open(id: string) {
+		editor.open({ nodeId: id, initialText: '', isNew: true, selectAll: false,
+			mobile: { host: actions as unknown as HTMLElement, root: false, virtual: false },
+			x: 10, y: 10, minWidth: 184, maxWidth: 340, minHeight: 44, radius: 12,
+			fontSize: 16, fontWeight: '400', accentColor: 'black', onCancel() {},
+			onCommit: (_, value, action) => {
+				commits.push(action + '/' + value);
+				if (action !== 'done') open('next');
+			},
+		});
+	}
+	open('first');
+	const dock = actions.children[0]!;
+	const input = dock.children[0]!.children[1]!;
+	const bar = dock.children[1]!;
+	assert.equal(host.children.length, 0, 'the mobile field is outside the pan surface');
+	assert.equal(bar.children[2]!.disabled, true);
+	assert.equal(bar.children[3]!.disabled, true);
+	assert.equal(bar.children[1]!.disabled, false);
+	input.value = '  ';
+	input.dispatch('input');
+	input.dispatch('keydown', { key: 'Tab' });
+	input.dispatch('keydown', { key: 'Enter', shiftKey: true });
+	assert.equal(commits.length, 0);
+	assert.equal(editor.isOpen(), true);
+	input.value = 'pin';
+	input.dispatch('compositionstart');
+	assert.deepEqual(bar.children.map(b => b.disabled), [false, true, true, true, true]);
+	input.dispatch('keydown', { key: 'Enter' });
+	input.dispatch('beforeinput', { inputType: 'insertParagraph' });
+	bar.children[2]!.dispatch('click');
+	assert.equal(commits.length, 0);
+	input.value = '拼音';
+	input.dispatch('compositionend');
+	assert.equal(bar.children[2]!.disabled, false);
+	bar.children[2]!.dispatch('click');
+	assert.equal(actions.children.length, 1);
+	assert.equal(dock.children[0]!.children[1], input);
+	assert.equal(input.value, '');
+	assert.equal(input.focused, true);
+	input.value = '同级';
+	input.dispatch('input');
+	bar.children[0]!.dispatch('click');
+	assert.equal(editor.isOpen(), true, 'a detached cancel button cannot close the next draft');
+	dock.children[2]!.children[3]!.dispatch('click');
+	input.value = '子主题';
+	input.dispatch('beforeinput', { inputType: 'insertLineBreak' });
+	assert.equal(editor.isOpen(), false);
+	assert.deepEqual(commits, ['add-sibling/拼音', 'add-child/同级', 'done/子主题']);
+	assert.equal(dock.isConnected, false);
+});
+
+test('mobile file rename cannot create branches using an external keyboard', () => {
+	installWindowTimers();
+	const host = new FakeEl('div');
+	const editor = new TopicEditorOverlay(host as unknown as HTMLElement);
+	const commits: string[] = [];
+	editor.open({ nodeId: 'root', initialText: 'Plan', isNew: false, selectAll: false,
+		mobile: { host: host as unknown as HTMLElement, root: true, virtual: true },
+		x: 0, y: 0, minWidth: 184, maxWidth: 340, minHeight: 44, radius: 12,
+		fontSize: 16, fontWeight: '400', accentColor: 'black', onCancel() {},
+		onCommit: (_, value, action) => commits.push(action + '/' + value),
+	});
+	const field = host.children[0]!.children[0]!.children[1]!;
+	field.value = 'New plan';
+	field.dispatch('keydown', { key: 'Tab' });
+	field.dispatch('keydown', { key: 'Tab', shiftKey: true });
+	field.dispatch('keydown', { key: 'Enter', shiftKey: true });
+	assert.deepEqual(commits, []);
+	assert.equal(editor.isOpen(), true);
+	field.dispatch('keydown', { key: 'Enter' });
+	assert.deepEqual(commits, ['done/New plan']);
+});
 
 test('spurious blur immediately after open() reclaims focus instead of closing editor', async () => {
 	const { flushRaf } = installWindowTimers();

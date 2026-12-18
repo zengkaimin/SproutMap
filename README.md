@@ -31,14 +31,23 @@ MindNode-style mind maps for Obsidian — rendered directly from standard Markdo
   - **Desktop Status Bar Telemetry**: displays live topic count, task completion count, and active layout in Obsidian's native footer
   - **Localized UI**: English, Simplified Chinese and Traditional Chinese, following Obsidian's language setting (other languages use English). Shortcut hints show `⌘` symbols on macOS and iPadOS and `Ctrl+…` on Windows and Linux. **Create new mind map** writes its starter topics in the same language.
   - On desktop, drag a topic onto another to reparent it. Use `Alt + ↑ / ↓` to reorder siblings.
-  - On touch screens, drag the background or an unselected topic to pan. Pinch to zoom and keep moving with one finger. To reparent a branch, tap to select it first, then drag it onto its new parent.
-  - **Toolbar**: Find, Undo, a zoom menu (zoom in, zoom out, fit to view, actual size), Focus, one button that collapses or expands all branches, Map style, Share and **More**. As the pane narrows, lower-priority tools move into **More**. On phones the header keeps Find, Undo, Map style and **More**, and the bottom **More** menu acts on the selected topic.
+  - On touch screens, swipe to pan, pinch to zoom, or double-tap empty space to fit the map. To move a branch, select it, pause briefly with your finger on it, then drag it onto its new parent. A longer press opens the topic menu. During a drag, pause over a folded branch to expand it or hold near an edge to pan. Release over empty space to cancel. You can also select **Move to…** in the topic menu and search for a parent by name or path.
+  - Select the four inward arrows to center the whole map, or press `Ctrl/Cmd + 0`. The button appears at the top right on desktop and bottom right on mobile. It shows **Fit** when the map slides out of view and fades away once the map fits. On phones and tablets, use the compass (**Navigate map**) to center the main topic or the selection, fit the map, or adjust zoom. In **Focus** mode, tap a topic in the path to go up a level. **Exit** restores the previous view. Find centers each match at a readable scale.
+  - Use the topic menu to choose a link when a topic contains several. You can enlarge an image preview and scroll it, or cancel a note edit to discard the changes.
+  - On mobile, type in the field below the map. The topic stays highlighted while you pan or zoom. Type a new topic before selecting **Sibling** or **Child** to keep writing. **Parent** saves and selects the parent. **Done** saves and closes the field. **Cancel** discards the current edit. On an existing task, **Complete** and **Reopen** keep the checkbox.
+  - **Toolbar**: Find, Undo, a zoom menu (zoom in, zoom out, fit to view, actual size), Focus, one button that collapses or expands all branches, Map style, Share and **More**. As the pane narrows, lower-priority tools move into **More**. On phones the header keeps Find, Navigate map, Undo, Map style and **More**. The topic toolbar acts on the selection and shares the top row in short landscape panes.
   - MindNode-style branch controls that stay out of the way: hovering or selecting a topic shows a small dot, in the branch color, where its child branches start. Click it to collapse; a collapsed topic shows an outlined count of hidden topics. The selected topic gets a **+** at the end of a short faded branch to add a child.
-  - Delete a topic with `⌫` / `Delete`, the context menu, a long press, or **Delete** in the phone action bar. The central topic can't be deleted.
+  - Delete a topic with `⌫` / `Delete` or the topic menu. On mobile, open **More** to see how many topics **Delete branch** will remove. Leaf topics also have a **Delete** button when space allows. Use **Undo** to restore a deletion. The central topic can't be deleted.
   - One-click task checkbox toggle (`⌘/Ctrl + Enter` or click checkbox), collapse/expand (`⌘/Ctrl + .` or `/`), and full undo/redo (`⌘/Ctrl + Z`)
   - Copy/cut/paste branches as clean Markdown lists (`⌘/Ctrl + C / X / V`)
   - Native `[[wikilink]]` hover previews and `⌘/Ctrl + Click` navigation. When a topic has several links, click the individual label with the modifier held. Markdown links support balanced parentheses and explicit `[label][id]` references defined in the same note.
   - Trackpad pan & pinch-to-zoom, zoom controls, fit to view (`⌘/Ctrl + 0`)
+
+## Read-only mode
+
+Maps open read-only on phones and tablets and editable on desktop. Select the lock in the toolbar to switch modes. Change either default under **Settings → Sprout Map → Canvas**. Your choice for a specific map is stored in the plugin's `data.json` separately for mobile and desktop. Choose **More → Use default mode for this map** to follow the platform setting again.
+
+While locked, drag from any topic to pan, double-tap a topic to center and enlarge it, or select a note to read and copy its text without opening the keyboard. Search, focus, folding, links, previews, copying and exporting still work. Unlock to edit, check tasks, move branches, change styles or use undo and redo. The lock applies to the map view. Edits made in Markdown still appear on the map.
 
 ## Commands & Entry Points
 
@@ -55,6 +64,7 @@ MindNode-style mind maps for Obsidian — rendered directly from standard Markdo
   - `Sprout Map: Export mind map as SVG`
   - `Sprout Map: Toggle focus mode`
   - `Sprout Map: Cycle mind map layout`
+  - `Sprout Map: Toggle read-only mode`
   - `Sprout Map: Edit topic note`
   - `Sprout Map: Find in mind map`
   - `Sprout Map: Fit mind map to view`

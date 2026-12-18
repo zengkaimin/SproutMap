@@ -18,8 +18,9 @@ test('registerSproutIcons registers the brand and interface icons', () => {
 	const reg = (obsidian as unknown as { __registeredIcons: Map<string, string> }).__registeredIcons;
 
 	const ids = Object.values(ICONS);
-	assert.equal(ids.length, 37);
-	assert.equal(new Set(ids).size, 37, 'every icon ID must be unique');
+	assert.equal(ids.length, 39);
+	assert.notEqual(reg.get(ICONS.lock), reg.get(ICONS.unlock));
+	assert.equal(new Set(ids).size, ids.length, 'every icon ID must be unique');
 
 	let duotoneCount = 0;
 	for (const id of ids) {

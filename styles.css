@@ -210,6 +210,25 @@
 	-webkit-touch-callout: none;
 }
 
+/* Viewport transforms belong to the stage. Inheriting each wheel delta invalidates the entire SVG. */
+@property --sm-tx {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --sm-ty {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --sm-scale {
+	syntax: "<number>";
+	inherits: false;
+	initial-value: 1;
+}
+
 .sprout-map-stage {
 	position: absolute;
 	top: 0;
@@ -229,6 +248,16 @@
 .sprout-map-stage svg.pele-mindmap {
 	display: block;
 	overflow: visible;
+}
+
+/* Keep measured boxes intact at overview scales. Selection and search restore full detail. */
+.sprout-map-stage.sm-overview g.pele-node:not(.sm-selected, .sm-search-hit, :hover, :focus-within) :is(.sm-note-btn, .sm-embed-excerpt, .sm-code-lines, .sm-preview-arrow),
+.sprout-map-stage.sm-overview g.pele-node:not(.sm-selected, .sm-search-hit, :hover, :focus-within) .sm-preview-table > text {
+	visibility: hidden;
+}
+
+.sprout-map-stage.sm-overview g.pele-node > rect:not(.sm-ring) {
+	filter: none;
 }
 
 .sprout-map-stage .pele-math {
@@ -1968,6 +1997,104 @@ kbd.sprout-map-kbd {
 	opacity: 0.75;
 }
 
+/* Match Canvas controls on desktop. Keep the icon within thumb reach on touch screens. */
+.sprout-map-container .sm-return-overview {
+	--icon-size: var(--canvas-controls-icon-size, 16px);
+	--icon-stroke: var(--canvas-controls-icon-stroke, 2px);
+	--sm-control-size: 34px;
+	position: absolute;
+	inset-inline-end: var(--size-4-2, 8px);
+	top: var(--size-4-2, 8px);
+	z-index: 14;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0;
+	height: var(--sm-control-size);
+	min-width: var(--sm-control-size);
+	padding: 0 calc((var(--sm-control-size) - var(--icon-size)) / 2 - 1px);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--canvas-controls-radius, var(--radius-m, 8px));
+	background: var(--background-primary);
+	box-shadow: var(--input-shadow, none);
+	color: var(--text-muted);
+	font: 500 13px/1 var(--font-interface);
+	touch-action: none;
+	cursor: var(--cursor, pointer);
+	transition: opacity 140ms ease-out, color 120ms ease, background-color 120ms ease;
+}
+
+.sm-is-mobile .sm-return-overview {
+	--icon-size: 20px;
+	--sm-control-size: 44px;
+	top: auto;
+	inset-inline-end: var(--size-4-4, 16px);
+	bottom: clamp(2px, 100% - 46px, 16px);
+	border-radius: 999px;
+	background: var(--interactive-normal, var(--background-primary));
+	box-shadow: var(--shadow-s, 0 2px 6px rgb(0 0 0 / 8%));
+	color: var(--text-normal);
+	font-size: 14px;
+}
+
+.sm-is-mobile .sprout-map-viewport:has(> .sm-delete-notice, > .sprout-map-empty-cta:not(.is-hidden)) .sm-return-overview {
+	bottom: clamp(2px, 100% - 46px, 72px);
+}
+
+.sprout-map-container .sm-return-overview[data-overview="hidden"] {
+	visibility: hidden;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 120ms ease-in, visibility 0s linear 120ms;
+}
+
+.sm-return-overview svg {
+	width: var(--icon-size);
+	height: var(--icon-size);
+	pointer-events: none;
+}
+
+/* Expand toward the map without moving the icon at the outer edge. */
+.sm-return-overview .sm-overview-label {
+	order: -1;
+	max-width: 0;
+	margin-inline-end: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	opacity: 0;
+	transition: max-width 160ms ease-out, margin-inline-end 160ms ease-out, opacity 100ms ease;
+}
+
+.sm-return-overview[data-overview="lost"] .sm-overview-label {
+	max-width: 4em;
+	margin-inline-end: 6px;
+	opacity: 1;
+}
+
+.sprout-map-container .sm-return-overview[data-overview="lost"] { color: var(--text-accent); }
+
+.sprout-map-container:has(> .sprout-map-style-panel) .sm-return-overview,
+.sprout-map-viewport:has(> :is(.sprout-map-inline-editor, .sprout-map-note-popover, .sprout-map-image-popover)) .sm-return-overview {
+	display: none;
+}
+
+.sprout-map-container .sm-return-overview:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+}
+
+@media (hover: hover) {
+	.sprout-map-container .sm-return-overview:hover { background: var(--background-secondary); color: var(--text-normal); }
+	.sm-return-overview:hover svg { transform: scale(1.07); }
+}
+
+.sprout-map-container .sm-return-overview:is(:active, .sm-touch-pressed) {
+	background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
+	color: var(--text-accent);
+}
+
+.sm-return-overview:is(:active, .sm-touch-pressed, [data-overview="hidden"]) svg { transform: scale(0.84); }
+
 /* ---------- Empty List Prompt ---------- */
 
 .sprout-map-empty-cta {
@@ -2001,13 +2128,58 @@ kbd.sprout-map-kbd {
 	display: none !important;
 }
 
+/* Reading keeps the full map geometry, so toggling never needs a layout pass. */
+.sprout-map-container.sm-read-only :is(.sm-add-btn, .sm-undo, .sm-redo, .sprout-map-hints, .sm-style-toggle),
+.sprout-map-container.sm-read-only .sprout-map-empty-cta > :not(.sm-empty-locked),
+.sprout-map-container:not(.sm-read-only) .sm-empty-locked {
+	display: none;
+}
+
+.sprout-map-container.sm-read-only .sprout-map-empty-cta > .sm-empty-locked {
+	display: inline;
+}
+
+.sprout-map-container.sm-read-only .sm-lock.is-active {
+	background: var(--sm-accent-hover) !important;
+	color: var(--text-accent);
+}
+
+.sprout-map-container.sm-read-only .sprout-map-stage g.pele-node,
+.sprout-map-container.sm-read-only .sprout-map-stage svg.pele-icon[data-icon^="task-"] {
+	cursor: grab;
+}
+
+.sprout-map-container.sm-read-only .sm-panning .sprout-map-stage g.pele-node {
+	cursor: grabbing;
+}
+
+.sm-note-reader {
+	min-height: 0;
+	max-height: 320px;
+	padding: 12px 14px;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	font-size: var(--font-ui-medium);
+	line-height: 1.6;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+	-webkit-user-select: text;
+	cursor: text;
+}
+
+.sm-note-reader:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+
 /* ---------- Mobile, Tablet & Touch Adaptation ---------- */
 
 /* The leaf already starts below Obsidian's header. Reserve only the overlapping navigation
    and side insets inside the leaf. Obsidian resizes the app when the keyboard opens. */
 .sprout-map-container.sm-is-mobile {
 	--sm-bottom: max(0px, var(--view-bottom-spacing, 0px), var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-	padding: 0 var(--safe-area-inset-right, env(safe-area-inset-right, 0px)) var(--sm-bottom)
+	padding: 0 var(--safe-area-inset-right, env(safe-area-inset-right, 0px)) max(var(--sm-bottom), var(--sm-keyboard-overlap, 0px))
 		var(--safe-area-inset-left, env(safe-area-inset-left, 0px)) !important;
 }
 
@@ -2030,6 +2202,7 @@ kbd.sprout-map-kbd {
 
 .sm-is-mobile .sprout-map-toolbar {
 	gap: 0;
+	padding-inline: 0;
 }
 
 .sprout-map-container.sm-is-mobile .sprout-map-tool-btn,
@@ -2051,6 +2224,241 @@ kbd.sprout-map-kbd {
 
 .sm-is-mobile .sprout-map-mobile-bar {
 	display: flex;
+}
+
+.sm-is-mobile .sm-redo svg {
+	transform: scaleX(-1);
+}
+
+.sm-is-mobile .sprout-map-mobile-btn[data-command="more"] svg {
+	transform: rotate(90deg);
+}
+
+.sprout-map-stage .pele-node .sm-touch-pressed {
+	opacity: 0.55;
+}
+
+.sm-is-mobile .sprout-map-stage g.pele-node.sm-editing {
+	visibility: visible;
+	pointer-events: auto;
+}
+
+.sm-is-mobile .sprout-map-stage g.pele-node.sm-editing > rect.sm-ring {
+	stroke: var(--interactive-accent);
+	stroke-width: 2px;
+	vector-effect: non-scaling-stroke;
+	fill: var(--sm-accent-soft);
+}
+
+.sm-is-mobile .sprout-map-stage g.pele-node.sm-editing > :is(.sm-add-btn, .sm-collapse-btn) {
+	display: none;
+}
+
+/* Keep the keyboard controls outside the pan surface and inside the leaf's safe area. */
+.sm-is-mobile .sm-edit-dock {
+	flex: none;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 0;
+	max-height: clamp(104px, 100% - 64px, 176px);
+	padding: 8px 10px 3px;
+	gap: 4px;
+	border-top: 1px solid var(--sm-border);
+	background: var(--background-primary);
+}
+
+.sm-edit-dock .sprout-map-inline-editor {
+	position: relative;
+	inset: auto;
+	transform: none;
+	grid-template-rows: minmax(0, 1fr);
+	width: min(100%, 580px);
+	max-width: none;
+	min-width: 0;
+	min-height: 44px;
+	max-height: none;
+	border: 1px solid var(--sm-accent-border);
+	border-radius: 12px;
+	background: var(--sm-surface-subtle);
+	box-shadow: none;
+	padding: 0 12px 0 22px;
+}
+
+.sm-edit-dock .sprout-map-inline-editor::before {
+	content: '';
+	position: absolute;
+	inset-block: 11px;
+	left: 10px;
+	width: 3px;
+	border-radius: 2px;
+	background: var(--sm-edit-accent, var(--interactive-accent));
+}
+
+.sm-edit-dock .sprout-map-inline-editor:focus-within {
+	border-color: color-mix(in srgb, var(--interactive-accent) 60%, var(--background-primary));
+}
+
+.sm-is-mobile .sm-edit-dock :is(.sprout-map-inline-mirror, textarea.sprout-map-inline-input) {
+	align-self: stretch;
+	min-height: 0;
+	max-height: none;
+	box-sizing: border-box;
+	padding: 9px 0;
+	font: 400 16px/24px var(--font-interface);
+	letter-spacing: normal;
+	text-align: start;
+	caret-color: var(--text-accent);
+}
+
+.sm-edit-dock textarea.sprout-map-inline-input::placeholder {
+	font-style: normal;
+	color: var(--text-muted);
+	opacity: 1;
+}
+
+.sm-is-mobile textarea.sprout-map-inline-input {
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.sm-is-mobile .sm-edit-actions {
+	display: flex;
+	flex: none;
+	align-items: center;
+	justify-content: space-between;
+	width: min(100%, 580px);
+	gap: 2px;
+}
+
+.sm-is-mobile .sm-edit-actions button,
+.sm-is-mobile .sm-delete-notice button {
+	min-width: 44px;
+	height: 44px;
+	padding: 0 3px;
+	border: none;
+	box-shadow: none;
+	background: transparent;
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+	touch-action: manipulation;
+}
+
+.sm-is-mobile .sm-edit-actions button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	border-radius: 10px;
+	font-size: 14px;
+	font-weight: 500;
+	white-space: nowrap;
+}
+
+.sm-is-mobile .sm-edit-icon {
+	display: inline-flex;
+	color: var(--text-accent);
+}
+
+.sm-is-mobile .sm-edit-icon svg {
+	width: 18px;
+	height: 18px;
+}
+
+.sm-is-mobile .sm-edit-actions [data-edit="cancel"] {
+	color: var(--text-muted);
+	margin-inline-end: auto;
+}
+
+.sm-is-mobile .sm-edit-actions :is([data-edit="add-child"], [data-edit="add-sibling"], [data-edit="parent"]) {
+	flex: 1 1 auto;
+}
+
+.sm-is-mobile .sm-edit-actions button:disabled {
+	opacity: 0.48;
+	cursor: default;
+}
+
+.sm-is-mobile .sm-edit-actions [data-edit="done"] {
+	min-width: 62px;
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-weight: 600;
+}
+
+.sm-is-mobile .sm-delete-notice button {
+	color: var(--text-accent);
+	font-weight: 600;
+}
+
+.sm-is-mobile .sm-edit-actions button:active,
+.sm-is-mobile .sm-delete-notice button:active {
+	background: var(--sm-accent-soft);
+}
+
+.sm-is-mobile .sm-edit-actions [data-edit="done"]:active {
+	background: var(--interactive-accent-hover, var(--interactive-accent));
+}
+
+@container sprout-map (max-width: 379px) {
+	.sm-is-mobile .sm-edit-icon { display: none; }
+	.sm-is-mobile .sm-edit-actions button { font-size: 13px; }
+	.sm-is-mobile .sm-edit-actions [data-edit="done"] { min-width: 52px; }
+}
+
+@container sprout-map (max-width: 309px) {
+	.sm-is-mobile .sm-edit-dock { padding-inline: 5px; }
+	.sm-is-mobile .sm-edit-actions button { font-size: 12px; padding-inline: 1px; }
+}
+
+/* Keep a branch visible above the keyboard in short landscape panes. */
+.sm-is-mobile.sm-edit-wide .sm-edit-dock {
+	flex-direction: row;
+	justify-content: center;
+	padding: 4px 8px;
+	gap: 8px;
+}
+
+.sm-is-mobile.sm-edit-wide .sprout-map-inline-editor {
+	flex: 1;
+	max-width: 580px;
+	max-height: 44px;
+}
+
+.sm-is-mobile.sm-edit-wide .sm-edit-actions {
+	width: clamp(292px, 49%, 420px);
+}
+
+@container sprout-map (max-width: 795px) {
+	.sm-edit-wide .sm-edit-actions .sm-edit-icon { display: none; }
+	.sm-edit-wide .sm-edit-actions button { font-size: 13px; }
+}
+
+.sm-is-mobile.sm-edit-tight:not(.sm-edit-wide) .sm-edit-dock {
+	gap: 0;
+	padding-block: 1px;
+	max-height: 91px;
+}
+
+.sm-is-mobile .sm-delete-notice {
+	position: absolute;
+	bottom: 10px;
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 28;
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	width: max-content;
+	max-width: calc(100% - 16px);
+	padding: 0 10px 0 16px;
+	border: 1px solid var(--sm-border);
+	border-radius: var(--radius-l);
+	background: var(--background-primary);
+	box-shadow: var(--sm-elevated-shadow);
+	font-size: var(--font-ui-small);
 }
 
 .sm-is-mobile .sprout-map-tag-bar,
@@ -2174,6 +2582,144 @@ kbd.sprout-map-kbd {
 	}
 }
 
+/* Keep navigation and topic actions in one row on short, wide leaves. */
+.sm-is-mobile.sm-short:not(.sm-overlay-open) {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	grid-template-rows: auto minmax(0, 1fr);
+}
+
+.sm-is-mobile.sm-short .sprout-map-viewport {
+	grid-area: 2 / 1 / 3 / -1;
+}
+
+.sm-is-mobile.sm-short .sprout-map-mobile-bar {
+	grid-area: 1 / 2;
+	inline-size: min(54cqw, 410px);
+	margin: 0;
+	padding: 2px 4px;
+	border: 0;
+	border-bottom: 1px solid var(--sm-border);
+	border-radius: 0;
+	box-shadow: none;
+}
+
+.sm-is-mobile .sprout-map-tool-sep,
+.sm-is-mobile .sprout-map-zoom-chip.sm-tool-wide,
+.sm-is-mobile.sm-short .sprout-map-header :is(.sm-tool-wide, .sm-tool-mid),
+.sm-is-mobile .sprout-map-header.is-searching :is(.sprout-map-toolbar, .sprout-map-focus-banner),
+.sm-is-mobile .sprout-map-header:has(.sprout-map-focus-banner:not(.is-hidden)) .sprout-map-toolbar > :not(:last-child, .sm-locate, .sm-lock) {
+	display: none;
+}
+
+.sm-is-mobile .sprout-map-focus-banner:not(.is-hidden) {
+	flex: 1 1 0;
+}
+
+.sm-is-mobile .sm-browsing .sprout-map-focus-banner > span {
+	display: flex;
+	flex: 1 1 0;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.sm-is-mobile .sm-browsing .sprout-map-focus-banner > span button,
+.sm-is-mobile .sm-note-cancel {
+	flex: none;
+	min-width: 44px;
+	height: 44px;
+	max-width: 132px;
+	padding: 0 8px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text-accent);
+	background: transparent;
+	box-shadow: none;
+}
+
+.sm-is-mobile .sm-browsing .sprout-map-focus-banner button + button::before {
+	content: '›';
+	margin-inline-end: 8px;
+	color: var(--text-muted);
+}
+
+.sm-is-mobile .sm-browsing .sprout-map-focus-banner button[aria-current] {
+	color: var(--text-normal);
+	font-weight: 600;
+}
+
+.sm-is-mobile .sprout-map-drag-ghost {
+	left: clamp(min(110px, 30%), var(--sm-ghost-x), max(70%, 100% - 110px));
+	transform: translateX(-50%);
+	max-width: min(220px, 60%);
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.sm-is-mobile .sprout-map-image-title {
+	flex: 1;
+}
+
+.sm-is-mobile .sprout-map-image-body.sm-image-large {
+	display: block;
+	overflow: auto;
+	touch-action: pan-x pan-y;
+}
+
+.sm-image-large .sprout-map-image-el {
+	width: 200%;
+	max-width: none;
+	max-height: none;
+}
+
+.sm-is-mobile :is(.sprout-map-note-header, .sprout-map-image-header) {
+	padding-block: 2px;
+}
+
+.sm-is-mobile .sprout-map-search {
+	max-width: none;
+}
+
+.sm-search-label {
+	display: flex;
+	flex: 1;
+	height: 100%;
+	min-width: 0;
+}
+
+.sm-reader-text {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+.sm-is-mobile :is(.sprout-map-note-close, .sm-note-cancel, .sprout-map-focus-banner button, .sm-edit-actions button, .sm-delete-notice button):focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -3px;
+}
+
+.sm-is-mobile :is(.sprout-map-note-close, .sm-note-cancel, .sprout-map-focus-banner button, .sprout-map-search-btn):active {
+	background: var(--background-modifier-hover) !important;
+}
+
+.theme-dark .sm-is-mobile .sprout-map-stage svg.sm-focus-mode :is(g.pele-node, path.pele-edge):not(.sm-focused) {
+	opacity: 0.24;
+}
+
+@container sprout-map (max-width: 329px) {
+	.sm-is-mobile .sprout-map-toolbar:has(.sm-redo:not(.is-hidden)) .sm-style-toggle { display: none; }
+}
+
+.sm-is-mobile.sm-short .sprout-map-toolbar:has(.sm-redo:not(.is-hidden)) .sm-style-toggle { display: none; }
+
+@container sprout-map (max-width: 374px) {
+	.sm-is-mobile .sprout-map-search-icon { display: none; }
+	.sm-is-mobile .sprout-map-search-field { padding-inline: 6px; }
+}
+
 /* Match the actual leaf, including a split or pop-out on a wide desktop. */
 /* Below this width the full tool row would squeeze the tag pills out of the header. */
 @container sprout-map (max-width: 640px) {
@@ -2197,9 +2743,13 @@ kbd.sprout-map-kbd {
 	.sm-is-mobile .sprout-map-mobile-btn-label { font-size: 10px; }
 }
 
-@container sprout-map (max-width: 289px) {
-	/* Task and note remain in the selected node's native menu. */
-	.sm-is-mobile .sprout-map-mobile-btn.sm-secondary-action { display: none; }
+/* Keep a 44px minimum for each action. Overflow actions remain in the topic menu. */
+@container sprout-map (max-width: 333px) {
+	.sm-is-mobile .sprout-map-mobile-bar [data-command="remove"] { display: none; }
+}
+
+@container sprout-map (max-width: 309px) {
+	.sm-is-mobile .sprout-map-mobile-bar [data-command="note"] { display: none; }
 }
 
 @keyframes sm-sheet-up {
@@ -2262,6 +2812,8 @@ kbd.sprout-map-kbd {
 }
 
 @media (prefers-reduced-motion: reduce) {
+	.sprout-map-container .sm-return-overview,
+	.sm-return-overview .sm-overview-label,
 	.sprout-map-stage.sm-animating,
 	.sprout-map-stage .pele-edge,
 	.sprout-map-stage g.pele-node,

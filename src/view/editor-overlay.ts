@@ -1,6 +1,11 @@
+import { setIcon } from 'obsidian';
 import { t } from '../i18n';
+import { ICONS } from '../ui/icons';
+
+export type EditAction = 'done' | 'add-child' | 'add-sibling' | 'parent';
 
 export interface EditSessionOptions {
+	mobile?: { host: HTMLElement; root: boolean; virtual: boolean };
 	nodeId: string;
 	initialText: string;
 	isNew: boolean;
@@ -15,19 +20,24 @@ export interface EditSessionOptions {
 	fontSize: number;
 	fontWeight: string;
 	accentColor: string;
-	onCommit: (nodeId: string, value: string, action: 'done' | 'add-child' | 'add-sibling') => void;
+	onCommit: (nodeId: string, value: string, action: EditAction) => void;
 	onCancel: (nodeId: string, isNew: boolean) => void;
 }
 
 /**
- * MindNode-style in-place topic editor that cleanly replaces the underlying SVG node
- * without overlapping frames, auto-sizes smoothly as you type, and handles CJK IME.
+ * Desktop edits in place. On touch devices the field stays beside the keyboard
+ * while the selected topic remains visible on the map.
  */
 export class TopicEditorOverlay {
 	private hostEl: HTMLElement;
 	private wrapEl: HTMLDivElement | null = null;
 	private inputEl: HTMLTextAreaElement | null = null;
 	private session: EditSessionOptions | null = null;
+	private mirror: HTMLElement | null = null;
+	private dock: HTMLElement | null = null;
+	private actions: HTMLElement | null = null;
+	private commitButtons = new Map<EditAction, HTMLButtonElement>();
+	private continuing = false;
 	private composing = false;
 	private finished = false;
 	private allowBlurCommit = false;
@@ -41,6 +51,10 @@ export class TopicEditorOverlay {
 		return this.session?.nodeId ?? null;
 	}
 
+	isComposing(): boolean {
+		return this.session !== null && this.composing;
+	}
+
 	isOpen(): boolean {
 		return this.session !== null;
 	}
@@ -50,7 +64,7 @@ export class TopicEditorOverlay {
 	}
 
 	open(options: EditSessionOptions): void {
-		this.close(false);
+		if (!this.continuing) this.close(false);
 		this.session = options;
 		this.composing = false;
 		this.finished = false;
@@ -69,7 +83,14 @@ export class TopicEditorOverlay {
 		const minH = Math.max(28, Math.round(options.minHeight));
 		const radius = Math.max(8, Math.min(24, Math.round(options.radius)));
 
-		const wrap = this.hostEl.createDiv({ cls: 'sprout-map-inline-editor' });
+		if (options.mobile && !this.dock) {
+			this.dock = options.mobile.host.createDiv({ cls: 'sm-edit-dock' });
+			// Tapping the space between actions must not blur and submit the field.
+			this.dock.addEventListener('pointerdown', evt => {
+				if (evt.target !== this.inputEl) evt.preventDefault();
+			});
+		}
+		const wrap = this.wrapEl ?? (this.dock ?? this.hostEl).createDiv({ cls: 'sprout-map-inline-editor' });
 		wrap.setCssProps({
 			'--sm-edit-x': `${Math.round(options.x)}px`,
 			'--sm-edit-y': `${Math.round(options.y)}px`,
@@ -82,32 +103,90 @@ export class TopicEditorOverlay {
 			'--sm-edit-accent': options.accentColor,
 		});
 
-		// Let the grid size both elements together, without forcing layout on each keystroke.
-		const mirror = wrap.createSpan({ cls: 'sprout-map-inline-mirror' });
+		this.wrapEl = wrap;
+		const textarea = this.inputEl ?? this.createInput(wrap);
+		this.inputEl = textarea;
+		textarea.value = options.initialText;
+		textarea.scrollTop = 0;
+		if (this.dock && options.mobile) {
+			textarea.placeholder = t(options.mobile.virtual ? 'mobileNamePlaceholder' : 'mobileTopicPlaceholder');
+			textarea.setAttribute('aria-label', t(options.mobile.virtual ? 'mobileRename' : 'mobileEditBar'));
+			this.showActions(this.dock, options.mobile);
+		}
+		this.autoSize();
+		textarea.focus({ preventScroll: true });
+		if (options.selectAll && options.initialText.length > 0) {
+			textarea.select();
+		} else {
+			const len = textarea.value.length;
+			textarea.setSelectionRange(len, len);
+		}
+	}
 
-		// No aria-label on textarea — Obsidian renders aria-label as a floating black tooltip.
+	private autoSize(): void {
+		if (!this.mirror || !this.inputEl) return;
+		this.mirror.textContent = (this.inputEl.value || this.inputEl.placeholder) + '\u200b';
+		for (const [action, button] of this.commitButtons) button.disabled = this.composing || !this.allows(action);
+	}
+
+	private allows(action: EditAction): boolean {
+		const session = this.session;
+		if (!session?.mobile || action === 'done') return true;
+		if (session.mobile.virtual || (session.mobile.root && action !== 'add-child')) return false;
+		return action === 'parent' || !session.isNew || !!this.inputEl?.value.trim();
+	}
+
+	private showActions(host: HTMLElement, { root, virtual }: NonNullable<EditSessionOptions['mobile']>): void {
+		this.actions?.remove();
+		this.commitButtons.clear();
+		const bar = host.createDiv({ cls: 'sm-edit-actions', attr: { role: 'group', 'aria-label': t('mobileEditBar') } });
+		this.actions = bar;
+		const add = (action: EditAction | 'cancel', label: string, icon?: string) => {
+			const button = bar.createEl('button', { attr: { type: 'button', 'data-edit': action } });
+			if (icon) setIcon(button.createSpan({ cls: 'sm-edit-icon', attr: { 'aria-hidden': 'true' } }), icon);
+			button.createSpan({ text: label });
+			if (action !== 'cancel') this.commitButtons.set(action, button);
+			// Preserve native click cancellation on swipes without transferring textarea focus.
+			button.addEventListener('pointerdown', evt => evt.preventDefault());
+			button.addEventListener('mousedown', evt => evt.preventDefault());
+			button.addEventListener('click', () => {
+				if (bar !== this.actions || button.disabled) return;
+				if (action === 'cancel') this.finishCancel();
+				else if (!this.composing) this.finishCommit(action);
+			});
+		};
+		add('cancel', t('mobileCancel'));
+		if (!root) {
+			add('parent', t('mobileUp'), ICONS.arrowUp);
+			add('add-sibling', t('mobileSibling'), ICONS.plus);
+		}
+		if (!virtual) add('add-child', t('mobileChild'), ICONS.child);
+		add('done', t('mobileDone'));
+	}
+
+	private createInput(wrap: HTMLElement): HTMLTextAreaElement {
+		this.mirror = wrap.createSpan({ cls: 'sprout-map-inline-mirror', attr: { 'aria-hidden': 'true' } });
 		const textarea = wrap.createEl('textarea', {
 			cls: 'sprout-map-inline-input',
-			attr: {
-				rows: '1',
-				spellcheck: 'false',
-				placeholder: t('topicPlaceholder'),
-			},
+			attr: { rows: '1', spellcheck: 'false', placeholder: t('topicPlaceholder'), enterkeyhint: 'done' },
 		});
-		textarea.value = options.initialText;
-
-		const autoSize = () => {
-			mirror.textContent = (textarea.value || textarea.placeholder) + ' ';
-		};
-
 		textarea.addEventListener('compositionstart', () => {
 			this.composing = true;
+			this.autoSize();
 		});
 		textarea.addEventListener('compositionend', () => {
 			this.composing = false;
-			autoSize();
+			this.autoSize();
 		});
-		textarea.addEventListener('input', autoSize);
+		textarea.addEventListener('input', () => this.autoSize());
+		// Some soft keyboards emit beforeinput without a usable Enter keydown.
+		textarea.addEventListener('beforeinput', evt => {
+			if (!this.session?.mobile || this.composing || evt.isComposing) return;
+			if (evt.inputType === 'insertLineBreak' || evt.inputType === 'insertParagraph') {
+				evt.preventDefault();
+				this.finishCommit('done');
+			}
+		});
 
 		textarea.addEventListener('keydown', (evt: KeyboardEvent) => {
 			evt.stopPropagation();
@@ -147,21 +226,11 @@ export class TopicEditorOverlay {
 			this.finishCommit('done');
 		});
 
-		this.wrapEl = wrap;
-		this.inputEl = textarea;
-
-		autoSize();
-		textarea.focus({ preventScroll: true });
-		if (options.selectAll && options.initialText.length > 0) {
-			textarea.select();
-		} else {
-			const len = textarea.value.length;
-			textarea.setSelectionRange(len, len);
-		}
+		return textarea;
 	}
 
 	reposition(x: number, y: number): void {
-		if (!this.wrapEl) return;
+		if (!this.wrapEl || this.dock) return;
 		this.wrapEl.setCssProps({
 			'--sm-edit-x': `${Math.round(x)}px`,
 			'--sm-edit-y': `${Math.round(y)}px`,
@@ -183,6 +252,11 @@ export class TopicEditorOverlay {
 		}
 		this.session = null;
 		this.inputEl = null;
+		this.mirror = null;
+		this.dock?.remove();
+		this.dock = null;
+		this.actions = null;
+		this.commitButtons.clear();
 		if (this.wrapEl) {
 			this.wrapEl.remove();
 			this.wrapEl = null;
@@ -192,11 +266,24 @@ export class TopicEditorOverlay {
 		}
 	}
 
-	private finishCommit(action: 'done' | 'add-child' | 'add-sibling'): void {
+	private finishCommit(action: EditAction): void {
 		const session = this.session;
 		const value = (this.inputEl?.value ?? '').replace(/\r?\n+/g, ' ').trim();
 		if (!session || this.finished) return;
+		if (!this.allows(action)) return;
 		this.finished = true;
+		if (session.mobile && (action === 'add-child' || action === 'add-sibling')) {
+			// The next draft opens synchronously. Keep the same focused DOM input across the handoff.
+			this.continuing = true;
+			this.session = null;
+			try {
+				session.onCommit(session.nodeId, value, action);
+			} finally {
+				this.continuing = false;
+				if (!this.session) this.close();
+			}
+			return;
+		}
 		this.close(false);
 		session.onCommit(session.nodeId, value, action);
 	}

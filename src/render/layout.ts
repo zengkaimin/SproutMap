@@ -51,8 +51,9 @@ export function computeCustomLayout(
 	sizes: ReadonlyMap<string, BoxSize>,
 	collapsedIds: ReadonlySet<string>,
 	spacing: SpacingId = 'normal',
+	previousSplit?: number,
 ): ComputedLayout {
-	if (layout === 'balanced') return layoutBalanced(root, sizes, collapsedIds, spacing);
+	if (layout === 'balanced') return layoutBalanced(root, sizes, collapsedIds, spacing, previousSplit);
 	if (layout === 'compact') return layoutOutline(root, sizes, collapsedIds, spacing);
 	if (layout === 'right') return layoutHorizontal(root, 1, sizes, collapsedIds, spacing);
 	if (layout === 'left') return layoutHorizontal(root, -1, sizes, collapsedIds, spacing);
@@ -230,72 +231,81 @@ function layoutRadial(
 	spacing: SpacingId,
 ): ComputedLayout {
 	const k = RADIAL_SCALE[spacing];
+	const gap = 12 * k;
 	const weights = new Map<string, number>();
-	const ringNodes = new Map<number, MapNode[]>();
-
 	const weigh = (node: MapNode, depth: number): number => {
-		const list = ringNodes.get(depth) ?? [];
-		list.push(node);
-		ringNodes.set(depth, list);
-
-		const kids = visibleChildren(node, depth, collapsedIds);
-		if (kids.length === 0) {
-			weights.set(node.id, 1);
-			return 1;
-		}
-		let sum = 0;
-		for (const c of kids) sum += weigh(c, depth + 1);
-		const w = Math.max(1, sum);
-		weights.set(node.id, w);
-		return w;
+		const box = sizeOf(sizes, node.id);
+		let children = 0;
+		for (const child of visibleChildren(node, depth, collapsedIds)) children += weigh(child, depth + 1);
+		const weight = Math.max(Math.hypot(box.width, box.height) + gap, children);
+		weights.set(node.id, weight);
+		return weight;
 	};
 	weigh(root, 0);
 
-	// Compute overlap-free ring radii from node footprints at each depth.
-	const maxDepth = Math.max(0, ...Array.from(ringNodes.keys()));
-	const ringRadius: number[] = [0];
-	const rootBox = sizeOf(sizes, root.id);
-	const rootDiag = Math.hypot(rootBox.width / 2, rootBox.height / 2);
-
-	for (let d = 1; d <= maxDepth; d++) {
-		const nodesAtD = ringNodes.get(d) ?? [];
-		let maxHalfExtent = 48;
-		let totalArc = 0;
-		for (const n of nodesAtD) {
-			const b = sizeOf(sizes, n.id);
-			const diag = Math.hypot(b.width / 2, b.height / 2);
-			maxHalfExtent = Math.max(maxHalfExtent, diag);
-			totalArc += Math.max(b.width * 0.72, b.height) + 26 * k;
+	// Keep sectors in angular order, including the last/first pair across twelve o'clock.
+	type Ray = { angle: number; x: number; y: number; box: BoxSize };
+	const rings: Ray[][] = [];
+	const rays = new Map<string, Ray>();
+	const divide = (node: MapNode, depth: number, start: number, span: number) => {
+		const kids = visibleChildren(node, depth, collapsedIds);
+		// A dominant (or only) branch can own most of the circle. Keep its children
+		// in an outward-facing fan so their links don't cut back across the centre.
+		const fan = 2 * Math.PI / 3;
+		if (depth > 0 && span > fan) {
+			start += (span - fan) / 2;
+			span = fan;
 		}
-		const prevR = ringRadius[d - 1] ?? 0;
-		const minStep = d === 1
-			? Math.max(135 * k, rootDiag + maxHalfExtent + 36 * k)
-			: Math.max(115 * k, maxHalfExtent * 1.45 + 34 * k);
-		const circumR = nodesAtD.length > 1 ? totalArc / (2 * Math.PI) : 0;
-		ringRadius[d] = Math.max(prevR + minStep, circumR);
+		const sum = kids.reduce((total, child) => total + weights.get(child.id)!, 0);
+		for (const child of kids) {
+			const arc = span * weights.get(child.id)! / sum;
+			const angle = start + arc / 2;
+			const ray = { angle, x: Math.cos(angle), y: Math.sin(angle), box: sizeOf(sizes, child.id) };
+			(rings[depth] ??= []).push(ray);
+			rays.set(child.id, ray);
+			divide(child, depth + 1, start, arc);
+			start += arc;
+		}
+	};
+	divide(root, 0, -Math.PI / 2, 2 * Math.PI);
+
+	const extent = (box: BoxSize) => Math.hypot(box.width, box.height) / 2;
+	let previous = extent(sizeOf(sizes, root.id));
+	const ringRadius: number[] = [0];
+	for (const [depth, ring] of rings.entries()) {
+		const largest = ring.reduce((max, ray) => Math.max(max, extent(ray.box)), 0);
+		let radius = ringRadius[depth]! + Math.max((depth ? 115 : 135) * k, previous + largest + 36 * k);
+		// On fixed rays, the x/y separations are linear in radius. Separating on either
+		// axis suffices. Stop once even the largest boxes cannot meet along this arc.
+		for (const [i, a] of ring.entries()) {
+			for (let j = i + 1; j < i + ring.length; j++) {
+				const b = ring[j % ring.length]!;
+				const arc = b.angle - a.angle + (j >= ring.length ? 2 * Math.PI : 0);
+				if (arc > Math.PI || 2 * radius * Math.sin(arc / 2) > extent(a.box) + largest + 2 * gap) break;
+				const rx = ((a.box.width + b.box.width) / 2 + gap) / Math.abs(a.x - b.x);
+				const ry = ((a.box.height + b.box.height) / 2 + gap) / Math.abs(a.y - b.y);
+				radius = Math.max(radius, Math.min(rx, ry));
+			}
+		}
+		ringRadius.push(radius);
+		previous = largest;
 	}
 
 	const positions = new Map<string, NodePlacement>();
 	const edges: EdgePathSpec[] = [];
 	positions.set(root.id, { x: 0, y: 0, side: 0 });
 
-	const placeSector = (node: MapNode, depth: number, startAngle: number, endAngle: number) => {
+	const placeSector = (node: MapNode, depth: number) => {
 		const kids = visibleChildren(node, depth, collapsedIds);
 		if (kids.length === 0) return;
 
 		const parentPos = positions.get(node.id) ?? { x: 0, y: 0, side: 0 };
 		const parentBox = sizeOf(sizes, node.id);
-		const totalWeight = kids.reduce((acc, c) => acc + (weights.get(c.id) ?? 1), 0) || 1;
-		const span = endAngle - startAngle;
-		const r = ringRadius[depth + 1] ?? 160;
-
-		let cursor = startAngle;
+		const r = ringRadius[depth + 1]!;
 		for (const child of kids) {
-			const w = weights.get(child.id) ?? 1;
-			const childSpan = (w / totalWeight) * span;
-			const angle = cursor + childSpan / 2;
-			const cx = Math.cos(angle) * r;
-			const cy = Math.sin(angle) * r;
+			const ray = rays.get(child.id)!;
+			const cx = ray.x * r;
+			const cy = ray.y * r;
 			const cBox = sizeOf(sizes, child.id);
 
 			positions.set(child.id, { x: cx, y: cy, side: cx < -0.5 ? -1 : 1 });
@@ -324,13 +334,11 @@ function layoutRadial(
 				d: `M${fmt(p0.x)},${fmt(p0.y)}C${fmt(ctrl1.x)},${fmt(ctrl1.y)} ${fmt(ctrl2.x)},${fmt(ctrl2.y)} ${fmt(p3.x)},${fmt(p3.y)}`,
 			});
 
-			placeSector(child, depth + 1, cursor, cursor + childSpan);
-			cursor += childSpan;
+			placeSector(child, depth + 1);
 		}
 	};
 
-	// Start slightly above 3 o'clock so main branches fan evenly left and right.
-	placeSector(root, 0, -Math.PI / 2, (Math.PI * 3) / 2);
+	placeSector(root, 0);
 	return finalizeBounds(positions, edges, sizes);
 }
 
@@ -457,6 +465,7 @@ function layoutBalanced(
 	sizes: ReadonlyMap<string, BoxSize>,
 	collapsedIds: ReadonlySet<string>,
 	spacing: SpacingId,
+	previousSplit?: number,
 ): ComputedLayout {
 	const gaps = BALANCED_GAPS[spacing];
 	const blockHeight = new Map<string, number>();
@@ -508,14 +517,20 @@ function layoutBalanced(
 	const total = main.reduce((sum, child) => sum + (blockHeight.get(child.id) ?? 0), 0);
 	let split = main.length;
 	let best = Infinity;
+	let prior = Infinity;
 	let above = 0;
 	for (let n = 1; n < main.length; n++) {
 		above += blockHeight.get(main[n - 1]?.id ?? '') ?? 0;
 		const imbalance = Math.abs(2 * above - total + (2 * n - main.length) * gaps.rootSibling);
+		if (n === previousSplit) prior = imbalance;
 		if (imbalance < best) {
 			best = imbalance;
 			split = n;
 		}
+	}
+	// Avoid moving whole branches across the root for a small change in wrapped height.
+	if (previousSplit !== undefined && Number.isFinite(prior) && prior <= best + Math.max(2 * gaps.rootSibling, total * 0.1)) {
+		split = previousSplit;
 	}
 	for (const [from, to, side] of [[0, split, 1], [split, main.length, -1]] as const) {
 		if (from >= to) continue;

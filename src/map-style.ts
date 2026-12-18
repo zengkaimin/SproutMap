@@ -12,6 +12,8 @@ import {
 	type SproutMapSettings,
 } from './settings';
 
+import { loadNoteAccess } from './map-access';
+
 const STYLE_KEYS = ['layout', 'palette', 'nodeStyle', 'branchStyle', 'branchShape', 'spacing', 'fontSize', 'maxNodeWidth'] as const;
 
 const oneOf = <T>(values: readonly T[], value: unknown): value is T => values.includes(value as T);
@@ -38,6 +40,11 @@ function cleanStyle(raw: unknown): Partial<MapStyle> {
 		if (VALID[key](value)) out[key] = value;
 	}
 	return out as Partial<MapStyle>;
+}
+
+/** Palette changes flow through CSS variables on the existing SVG. */
+export function needsMapRender(previous: MapStyle | undefined, next: MapStyle): boolean {
+	return !previous || STYLE_KEYS.some(key => key !== 'palette' && previous[key] !== next[key]);
 }
 
 export function defaultStyle(settings: SproutMapSettings): MapStyle {
@@ -88,6 +95,9 @@ export function loadSettingsData(raw: unknown): SproutMapSettings {
 		...(base.layout ? { defaultLayout: base.layout } : {}),
 		...base,
 		showShortcutHints: typeof data.showShortcutHints === 'boolean' ? data.showShortcutHints : DEFAULT_SETTINGS.showShortcutHints,
+		readOnlyMobile: typeof data.readOnlyMobile === 'boolean' ? data.readOnlyMobile : DEFAULT_SETTINGS.readOnlyMobile,
+		readOnlyDesktop: typeof data.readOnlyDesktop === 'boolean' ? data.readOnlyDesktop : DEFAULT_SETTINGS.readOnlyDesktop,
+		noteAccess: loadNoteAccess(data.noteAccess),
 		noteStyles: {},
 	};
 	delete (settings as Partial<MapStyle>).layout;

@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting } from 'obsidian';
 import { I18nKey, t } from './i18n';
+import type { NoteAccess } from './map-access';
 import type SproutMapPlugin from './main';
 
 export type PaletteId = 'sprout' | 'mindnode' | 'nordic' | 'monochrome';
@@ -80,6 +81,9 @@ export interface MapStyle {
 }
 
 export interface SproutMapSettings {
+	readOnlyMobile: boolean;
+	readOnlyDesktop: boolean;
+	noteAccess: Record<string, NoteAccess>;
 	defaultLayout: LayoutId;
 	palette: PaletteId;
 	nodeStyle: NodeStyleId;
@@ -103,6 +107,9 @@ export const DEFAULT_SETTINGS: SproutMapSettings = {
 	fontSize: 15,
 	maxNodeWidth: 240,
 	showShortcutHints: true,
+	readOnlyMobile: true,
+	readOnlyDesktop: false,
+	noteAccess: {},
 	noteStyles: {},
 };
 
@@ -116,8 +123,8 @@ export class SproutMapSettingTab extends PluginSettingTab {
 
 	private async change(patch: Partial<SproutMapSettings>): Promise<void> {
 		Object.assign(this.plugin.settings, patch);
-		await this.plugin.saveSettings();
 		this.plugin.refreshOpenViews();
+		await this.plugin.saveSettings();
 	}
 
 	private choice<T extends string>(
@@ -182,6 +189,16 @@ export class SproutMapSettingTab extends PluginSettingTab {
 			(palette) => this.change({ palette }));
 
 		new Setting(containerEl).setName(t('setCanvasHeading')).setHeading();
+		for (const key of ['readOnlyMobile', 'readOnlyDesktop'] as const) {
+			new Setting(containerEl).setName(t(key)).setDesc(t('readOnlyDefaultDesc'))
+				.addToggle(toggle => toggle.setValue(s[key]).onChange(async value => {
+					if (value && !this.plugin.canLockDefault(key === 'readOnlyMobile')) {
+						toggle.setValue(s[key]);
+						return;
+					}
+					await this.change({ [key]: value });
+				}));
+		}
 		new Setting(containerEl)
 			.setName(t('setHintsName'))
 			.setDesc(t('setHintsDesc'))

@@ -13,7 +13,7 @@ function keyboardView() {
 	const counts = { renders: 0, saves: 0, canvasFocus: 0 };
 	let session: EditSessionOptions;
 	const view = Object.assign(Object.create(SproutMapView.prototype), {
-		doc, selectedId: first.id, undoStack: [], redoStack: [], collapsedIds: new Set(),
+		doc, selectedId: first.id, undoStack: [], redoStack: [], collapsedIds: new Set(), layoutAnimations: [],
 		viewportEl: { focus: () => counts.canvasFocus++ },
 		viewport: { scale: 1, finishAnimation() {}, ensureVisible() {}, svgToViewport: () => ({ x: 0, y: 0 }) },
 		plugin: { getStyleForFile: () => ({ layout: 'right', fontSize: 15, maxNodeWidth: 250 }) },
@@ -65,6 +65,61 @@ test('unchanged text skips rendering and cancelling the next draft preserves the
 	assert.equal(view.getViewData(), '- Root\n\t- Edited\n');
 	view.undo();
 	assert.equal(view.getViewData(), '- Root\n\t- First\n');
+});
+
+test('invalid operations on a file title and unavailable moves leave redo and full undo history untouched', () => {
+	const { view, counts } = keyboardView();
+	view.doc = parseDoc('- A\n- B');
+	const { root } = view.doc;
+	const undo = Array.from({ length: 80 }, (_, i) => i);
+	view.undoStack = [...undo];
+	view.redoStack = ['redo'];
+	view.toggleTask(root.id, false);
+	view.toggleTask(root.children[0].id, true);
+	view.reorderNode(root.children[0].id, -1);
+	view.deleteNode('missing');
+	view.triggerAddChild('missing');
+	assert.deepEqual(view.redoStack, ['redo']);
+	assert.deepEqual(view.undoStack, undo);
+	assert.equal(counts.saves, 0);
+});
+
+test('cancelling a draft restores the previous selection, folded state and history including the oldest entry', () => {
+	const { view, first, session } = keyboardView();
+	view.undoStack = Array.from({ length: 80 }, (_, i) => i);
+	view.redoStack = ['redo'];
+	view.collapsedIds.add(first.id);
+	view.triggerAddChild(first.id);
+	assert.equal(view.collapsedIds.has(first.id), false);
+	session().onCancel(session().nodeId, true);
+	assert.equal(view.selectedId, first.id);
+	assert.equal(view.collapsedIds.has(first.id), true);
+	assert.equal(view.undoStack.length, 80);
+	assert.equal(view.undoStack[0], 0);
+	assert.deepEqual(view.redoStack, ['redo']);
+});
+
+test('Parent on an empty sibling draft discards the draft and goes up one level', () => {
+	const { view, first, session } = keyboardView();
+	view.triggerAddSibling(first.id, false);
+	view.selectNode = (id: string) => { view.selectedId = id; };
+	session().onCommit(session().nodeId, '', 'parent');
+	assert.equal(view.selectedId, view.doc.root.id);
+	assert.equal(view.doc.root.children.length, 1);
+	assert.equal(view.undoStack.length, 0);
+});
+
+test('a stale deletion prompt cannot undo later edits', () => {
+	const { view, first } = keyboardView();
+	let restore: () => void;
+	view.mobile = { clearUndo() {}, showUndo(count: number, fn: () => void) {
+		assert.equal(count, 1);
+		restore = fn;
+	} };
+	view.deleteNode(first.id);
+	view.pushUndo();
+	restore!();
+	assert.equal(view.undoStack.length, 2);
 });
 
 // Minimal SVG group stub: tracks attributes and which node group it is attached to.
@@ -226,6 +281,47 @@ test('deleting a topic is undoable and never deletes the central topic', () => {
 	assert.equal(view.undoStack.length, 1);
 	view.undo();
 	assert.equal(view.getViewData(), '- Root\n\t- First\n\t\t- Child\n\t- Second\n');
+});
+
+test('folding a parent selects it and keeps its screen position when the layout shifts', () => {
+	const { view } = keyboardView();
+	const doc = parseDoc('- Root\n\t- Branch\n\t\t- Child\n');
+	const branch = doc.root.children[0]!;
+	view.doc = doc;
+	view.selectedId = branch.children[0]!.id;
+	view.searchUnfolded = new Set();
+	const viewport = new ViewportController({} as HTMLElement, { setCssProps() {} } as unknown as HTMLElement, () => {});
+	viewport.scale = 1.5;
+	viewport.setSize({ width: 1000, height: 800 });
+	view.viewport = viewport;
+	const node = { svgX: 300, svgY: 200, width: 100, height: 42 };
+	view.rendered.nodes = new Map([[branch.id, node]]);
+	view.renderMap = () => { view.rendered.nodes.set(branch.id, { ...node, svgX: 200, svgY: 350 }); };
+	view.toggleCollapse(branch.id);
+	assert.equal(view.selectedId, branch.id);
+	assert.deepEqual(viewport.svgToViewport(200, 350), { x: 450, y: 300 });
+});
+
+test('external changes invalidate old undo and redo trees but keep the visible folded selection', () => {
+	const { view } = keyboardView();
+	view.doc = parseDoc('- Parent\n\t- [ ] Task\n- Other');
+	const branch = view.doc.root.children[0];
+	view.selectedId = branch.children[0].id;
+	view.collapsedIds.add(branch.id);
+	view.searchUnfolded = new Set();
+	view.searchHits = [];
+	view.previewedUrls = new Set();
+	view.editor = null;
+	view.updateMobileBarVisibility = () => {};
+	view.pushUndo();
+	view.redoStack.push(view.undoStack[0]);
+	view.setViewData('- Parent\n\t- [x] Task\n- Other\n- External', false);
+	view.undo();
+	view.redo();
+	assert.equal(view.undoStack.length + view.redoStack.length, 0);
+	assert.ok(view.getViewData().includes('External'));
+	assert.equal(view.selectedId, view.doc.root.children[0].id);
+	assert.ok(view.collapsedIds.has(view.selectedId));
 });
 
 test('revealing a new node uses observed viewport size without reflow or animation', () => {

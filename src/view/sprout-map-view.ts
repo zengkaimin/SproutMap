@@ -6,22 +6,26 @@ import { linkDefinitions, parseDoc, parseOutline } from '../model/parse';
 import { idRemapper } from '../model/remap';
 import { findTopics } from '../model/search';
 import { serializeDoc, writeList } from '../model/serialize';
-import { cloneTree, collectMapTags, descendantTaskStats, taskState, findNode, pathTo, walk } from '../model/tree';
+import { cloneTree, collectMapTags, indexSubtrees, taskState, findNode, pathTo, parentOf, countDescendants, walk } from '../model/tree';
 import { MapDoc, MapNode, RootMode } from '../model/types';
-import { buildStandaloneSvg, copyPngBlobToClipboard, svgToPngBlob } from '../render/export';
+import { buildStandaloneSvg, copyPngBlobToClipboard, mapToPng, PngSizeError } from '../render/export';
+import { needsMapRender } from '../map-style';
+import { readOnlyFor } from '../map-access';
 import { deliverExport } from './export-delivery';
 import { ensureMathJaxLoaded, isMathJaxReady, resolveObsidianMath } from '../render/math';
 import { RenderedMap, renderMindmapInto, updateFocus, updateSelection, updateTask } from '../render/pele-renderer';
 import { hasStaleLabelBoxes, labelTextDrift } from '../render/text-check';
 import { forgetTextWidths } from 'pele/core';
 import { LabelWidths } from '../render/label-widths';
+import { patchPlainLabel } from '../render/node-cache';
+import { animateLayout } from '../render/layout-motion';
 import type SproutMapPlugin from '../main';
 import { ALL_LAYOUTS, ALL_NODE_STYLES, ALL_PALETTES, LAYOUT_LABEL_KEYS, LayoutId, MapStyle } from '../settings';
 import { ICONS } from '../ui/icons';
 import { formatKeys, isAppleKeyboard, withKeys } from '../ui/keys';
 import { openShortcutsModal } from '../ui/shortcuts-modal';
 import { hasLinkedEditor, showLinkedLine } from './editor-link';
-import { TopicEditorOverlay } from './editor-overlay';
+import { TopicEditorOverlay, type EditAction } from './editor-overlay';
 import { ImagePreviewPopover } from './image-preview';
 import { topicPreviews } from '../model/previews';
 import { BlockPreviewModal } from './block-preview-modal';
@@ -39,9 +43,12 @@ import {
 	reparentNode,
 } from './map-operations';
 import { registerMapGestures } from './map-gestures';
+import { TAP_SLOP, TouchAction, touchIntent, touchTarget } from './touch-actions';
 import { MapSearchBar } from './map-search';
+import { MobileActions, type MobileAction } from './mobile-actions';
 import { StylePanel } from './style-panel';
-import { ViewportController } from './viewport';
+import { BranchDrag, chooseDestination, moveTargets } from './branch-move';
+import { ViewportController, type OverviewState } from './viewport';
 
 export const SPROUT_VIEW_TYPE = 'sprout-map-view';
 
@@ -52,10 +59,13 @@ interface Snapshot {
 }
 
 interface DragState {
+	tracker?: BranchDrag;
 	nodeId: string;
 	previewIndex?: number;
 	pointerId: number;
 	pointerType: string;
+	started: number;
+	moved: boolean;
 	startX: number;
 	startY: number;
 	lastX: number;
@@ -77,6 +87,13 @@ export class SproutMapView extends TextFileView {
 	private selectedId: string | null = null;
 	private collapsedIds = new Set<string>();
 	private focusMode = false;
+	private locked = false;
+	private lockBtn?: ButtonComponent;
+	private accessVersion = 0;
+	private cancelPress?: () => void;
+	private focusOrigin?: { x: number; y: number; scale: number };
+	private destination?: ReturnType<typeof chooseDestination>;
+	private exporting = false;
 	private activeTag: string | null = null;
 	private undoStack: Snapshot[] = [];
 	private redoStack: Snapshot[] = [];
@@ -96,12 +113,16 @@ export class SproutMapView extends TextFileView {
 	private shareBtnEl!: HTMLButtonElement;
 	private shareFlashTimer: number | null = null;
 	private mobileBarEl!: HTMLDivElement;
-	private mobileDeleteBtnEl?: HTMLButtonElement;
+	private mobile?: MobileActions;
+	private redoBtnEl?: HTMLButtonElement;
+	private draft?: { id: string; before: Snapshot; undo: Snapshot[]; redo: Snapshot[]; folded?: string };
 	private focusBannerEl!: HTMLDivElement;
 	private focusBannerLabelEl!: HTMLSpanElement;
 	private tagBarEl!: HTMLDivElement;
 	private hintEl!: HTMLDivElement;
 	private emptyStateEl!: HTMLDivElement;
+	private overviewBtn!: HTMLButtonElement;
+	private overviewState: OverviewState = 'hidden';
 
 	private viewport!: ViewportController;
 	private editor!: TopicEditorOverlay;
@@ -110,6 +131,11 @@ export class SproutMapView extends TextFileView {
 	private excerpts!: NoteExcerpts;
 	private blockModal?: BlockPreviewModal;
 	private rendered: RenderedMap | null = null;
+	private renderedStyle?: MapStyle;
+	private layoutAnimations: Animation[] = [];
+	private balancedSplit?: number;
+	private renderPending = false;
+	private deferredAnchor?: { svgX: number; svgY: number };
 	private needsFit = true;
 	private openingFit: { tx: number; ty: number; scale: number } | null = null;
 	private fontFamily: string | null = null;
@@ -178,6 +204,7 @@ export class SproutMapView extends TextFileView {
 		registerMapGestures(this, this.contentEl, surface);
 		this.emptyStateEl = this.viewportEl.createDiv({ cls: 'sprout-map-empty-cta is-hidden' });
 		this.buildEmptyCta();
+		this.buildOverviewButton();
 
 		this.editor = new TopicEditorOverlay(this.viewportEl);
 		this.notePopover = new NotePopover(this.viewportEl);
@@ -185,7 +212,7 @@ export class SproutMapView extends TextFileView {
 		this.excerpts = new NoteExcerpts(this.app, () => this.file);
 		this.registerEvent(this.app.metadataCache.on('changed', file => void this.excerpts.refresh(file)));
 		const rebind = () => {
-			if (!this.renderedWhileHidden) void this.excerpts.refresh();
+			if (!this.renderPending) void this.excerpts.refresh();
 		};
 		this.registerEvent(this.app.vault.on('delete', rebind));
 		this.registerEvent(this.app.vault.on('create', rebind));
@@ -202,6 +229,7 @@ export class SproutMapView extends TextFileView {
 		});
 		this.viewport = new ViewportController(this.viewportEl, this.stageEl, (state) => {
 			this.updateZoomLabel(state.scale);
+			this.updateOverviewButton();
 			this.syncEditorPosition();
 		});
 
@@ -216,23 +244,46 @@ export class SproutMapView extends TextFileView {
 		this.buildMobileActionBar();
 		this.buildHintBar();
 		this.bindEvents();
+		this.refreshAccess();
 
 		this.resizeObserver = new ResizeObserver((entries) => {
 			this.updateStatusBarClearance();
+			const pane = entries.find(item => item.target === this.contentEl)?.contentRect;
+			if (pane && Platform.isMobile) {
+				this.contentEl.toggleClass('sm-short', pane.width >= 640 && pane.height <= 440);
+				this.contentEl.toggleClass('sm-edit-wide', pane.width >= 560 && pane.height <= 260);
+				this.contentEl.toggleClass('sm-edit-tight', pane.height < 136);
+				this.syncKeyboardInset();
+			}
 			const entry = entries.find((item) => item.target === this.viewportEl);
 			if (!entry) return;
 			this.scheduleTextCheck();
 			const refit = (this.needsFit || this.isUntouchedFit()) && !this.editor.isOpen();
-			this.viewport.setSize(entry.contentRect, !refit && !this.editor.isOpen());
-			if (Platform.isMobile && this.editor.activeNodeId) {
+			const overview = !refit && this.rendered && this.viewport.isFitted(this.rendered.width, this.rendered.height, 0.5);
+			this.viewport.setSize(entry.contentRect, !refit && !overview && !this.editor.isOpen());
+			if (overview) {
+				this.fitToView(false);
+			} else if (Platform.isMobile && this.editor.activeNodeId) {
 				const node = this.rendered?.nodes.get(this.editor.activeNodeId);
-				if (node) this.viewport.centerInUpperHalf(node.svgX, node.svgY);
+				if (node) this.viewport.keepEditingTopicVisible(node.svgX, node.svgY, node.width, node.height);
 			}
 			if (refit && this.rendered && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
 				this.fitInitialView();
 			}
+			this.updateOverviewButton();
 		});
 		this.resizeObserver.observe(this.viewportEl);
+		if (Platform.isMobile) this.resizeObserver.observe(this.contentEl);
+		const visual = this.contentEl.win.visualViewport;
+		if (Platform.isMobile && visual) {
+			const syncKeyboard = () => this.syncKeyboardInset();
+			visual.addEventListener('resize', syncKeyboard);
+			visual.addEventListener('scroll', syncKeyboard);
+			this.register(() => {
+				visual.removeEventListener('resize', syncKeyboard);
+				visual.removeEventListener('scroll', syncKeyboard);
+			});
+		}
 		// Obsidian's desktop status bar floats over the bottom-right of the workspace and its width
 		// follows its text, so the bottom hints re-measure whenever it changes size.
 		const statusBar = this.contentEl.doc.querySelector<HTMLElement>('.status-bar');
@@ -304,10 +355,15 @@ export class SproutMapView extends TextFileView {
 		if (this.textCheckFrame !== null) return;
 		this.textCheckFrame = window.requestAnimationFrame(() => {
 			this.textCheckFrame = null;
+			if (!this.viewportEl.isShown()) return;
+			if (this.renderPending) {
+				this.renderMap();
+				return;
+			}
 			const svg = this.rendered?.svg;
-			if (!svg?.isConnected || !this.viewportEl.isShown() || this.editor.isOpen()) return;
+			if (!svg?.isConnected || this.editor.isOpen()) return;
 			const drift = labelTextDrift(svg);
-			const stale = this.renderedWhileHidden || hasStaleLabelBoxes(this.rendered!.nodes.values());
+			const stale = hasStaleLabelBoxes(this.rendered!.nodes.values());
 			if ((drift === null || drift < 0.02) && !stale) {
 				this.textFixAttempts = 0;
 				return;
@@ -323,6 +379,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onClose(): Promise<void> {
+		this.mobile?.clearUndo();
+		this.destination?.close();
 		this.blockModal?.close();
 		if (this.textCheckFrame !== null) {
 			window.cancelAnimationFrame(this.textCheckFrame);
@@ -341,6 +399,7 @@ export class SproutMapView extends TextFileView {
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		if (this.file) this.releaseLinkedEditors(this.file.path);
+		this.stopLayoutMotion();
 		this.viewport?.destroy();
 		this.contentEl.empty();
 		this.plugin.syncActiveStatusBar();
@@ -358,6 +417,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	getViewData(): string {
+		if (this.locked) return this.lastSavedText;
 		const serialized = serializeDoc(this.doc);
 		this.lastSavedText = serialized.text;
 		return serialized.text;
@@ -367,29 +427,40 @@ export class SproutMapView extends TextFileView {
 		if (!clear && data === this.lastSavedText) {
 			return;
 		}
+		this.endDrag(true);
+		this.destination?.close();
+		this.destination = undefined;
 		this.blockModal?.close();
 		this.editor?.close(false);
 		this.notePopover?.close(false);
 		this.imagePreview?.close(false);
 		this.updateMobileBarVisibility();
 		this.lastSavedText = data;
+		this.draft = undefined;
 		this.previewedUrls.clear();
 		const previous = this.doc;
+		const oldSelection = this.selectedId;
 		this.doc = parseDoc(data);
 		this.lineIndex = null;
 
+		// Snapshots contain whole trees. An external edit cannot be undone with a tree from
+		// before the edit. Echoes of our own saves have already returned above.
+		this.undoStack = [];
+		this.redoStack = [];
+		this.updateHistoryUi();
 		if (clear) {
-			this.undoStack = [];
-			this.redoStack = [];
+			this.refreshAccess();
+			this.deferredAnchor = undefined;
+			this.balancedSplit = undefined;
 			this.collapsedIds.clear();
 			this.searchUnfolded.clear();
 			this.focusMode = false;
+			this.focusOrigin = undefined;
 			this.activeTag = null;
 			this.updateFocusUi();
 			// Each note keeps its own palette and topic style.
 			this.applyAppearanceClasses();
 			this.stylePanel?.refresh();
-			this.updateHistoryUi();
 			this.selectedId = this.doc.root.id;
 			this.needsFit = true;
 			this.openingFit = null;
@@ -397,13 +468,19 @@ export class SproutMapView extends TextFileView {
 			this.carryOverState(previous);
 		}
 
-		this.renderMap();
+		if (clear) this.renderMap();
+		else this.redrawAt(this.selectedId, oldSelection);
 		if (clear && this.app.workspace.getActiveViewOfType(SproutMapView) === this) {
 			this.focusCanvas();
 		}
 	}
 
 	clear(): void {
+		this.endDrag(true);
+		this.destination?.close();
+		this.destination = undefined;
+		this.focusOrigin = undefined;
+		this.draft = undefined;
 		this.excerpts?.reset();
 		this.blockModal?.close();
 		this.editor?.close(false);
@@ -425,17 +502,84 @@ export class SproutMapView extends TextFileView {
 		this.redoStack = [];
 		this.updateHistoryUi();
 		this.updateMobileBarVisibility();
+		this.stopLayoutMotion();
 		this.stageEl?.empty();
 		this.rendered = null;
+		this.updateOverviewButton();
+		this.renderPending = false;
+		this.deferredAnchor = undefined;
+		this.renderedStyle = undefined;
+		this.balancedSplit = undefined;
+	}
+
+	/** A lock must not save a second pane's unfinished copy of the note. */
+	canLock(shared: boolean): boolean {
+		if (this.locked) return true;
+		if (this.editor?.isComposing() || this.notePopover?.isComposing()) return false;
+		return !shared || !(this.editor?.isOpen() || this.notePopover?.isOpen());
+	}
+
+	isReadOnly(): boolean {
+		return this.locked;
+	}
+
+	toggleReadOnly(): void {
+		if (!this.file) return;
+		void this.plugin.setReadOnly(this.file.path, !this.locked);
+		if (!this.editor.isOpen() && !this.notePopover.isOpen()) this.viewportEl.focus({ preventScroll: true });
+	}
+
+	/** Finish the old editing session before changing access. Browsing never creates history. */
+	refreshAccess(): void {
+		if (!this.lockBtn) return;
+		const next = readOnlyFor(this.plugin.settings, this.file?.path, Platform.isMobile);
+		if (next !== this.locked) {
+			this.cancelPress?.();
+			this.endDrag(true);
+			this.destination?.close();
+			this.lastNodeTap = null;
+			this.editor.commitAndClose();
+			this.notePopover.saveAndClose();
+			this.stylePanel.close(false);
+			this.locked = next;
+			this.accessVersion++;
+			this.updateHistoryUi();
+			this.updateMobileBarVisibility();
+			this.updateMobileActions();
+		}
+		this.contentEl.toggleClass('sm-read-only', next);
+		this.lockBtn.setIcon(next ? ICONS.lock : ICONS.unlock).setTooltip(t(next ? 'unlockMap' : 'lockMap'));
+		const button = this.lockBtn.buttonEl;
+		button.toggleClass('is-active', next);
+		button.setAttribute('aria-pressed', String(next));
+		this.viewportEl.setAttribute('aria-description', next ? t('readOnlyHint') : '');
+	}
+
+	private addAccessItems(menu: Menu): void {
+		const path = this.file?.path;
+		if (!path) return;
+		const mobile = Platform.isMobile;
+		const own = this.plugin.settings.noteAccess[path]?.[mobile ? 'mobile' : 'desktop'];
+		const locked = this.locked;
+		menu.addItem(item => item.setTitle(t(locked ? 'unlockMap' : 'lockMap')).setIcon(locked ? ICONS.unlock : ICONS.lock)
+			.onClick(() => { if (this.file?.path === path && this.locked === locked) this.toggleReadOnly(); }));
+		if (own !== undefined) menu.addItem(item => item.setTitle(t('followAccessDefault')).setIcon('rotate-ccw')
+			.onClick(() => { if (this.file?.path === path) void this.plugin.setReadOnly(path, null); }));
 	}
 
 	refreshFromSettings(): void {
-		this.fontFamily = null;
+		this.refreshAccess();
 		this.applyAppearanceClasses();
 		this.stylePanel?.refresh();
-		this.hintEl?.toggleClass('is-hidden', !this.plugin.settings.showShortcutHints);
-		this.updateStatusBarClearance();
-		this.renderMap();
+		const hideHints = !this.plugin.settings.showShortcutHints;
+		if (this.hintEl && this.hintEl.hasClass('is-hidden') !== hideHints) {
+			this.hintEl.toggleClass('is-hidden', hideHints);
+			this.updateStatusBarClearance();
+		}
+		const next = this.style();
+		if (!needsMapRender(this.renderedStyle, next)) return;
+		if (this.renderedStyle?.layout === next.layout) this.redrawAt(this.selectedId);
+		else this.renderMap();
 	}
 
 	/** Public actions used by commands and menus. */
@@ -492,7 +636,7 @@ export class SproutMapView extends TextFileView {
 		if (!this.rendered) return;
 		this.needsFit = false;
 		this.openingFit = null;
-		this.fitToView(false);
+		this.viewport.fit(this.rendered.width, this.rendered.height, false, true);
 		// Opening a wide map at full extent can shrink labels to just a few pixels on a phone.
 		// Keep the central topic readable. The explicit Fit action still shows the whole map.
 		const root = this.rendered.nodes.get(this.doc.root.id);
@@ -511,13 +655,14 @@ export class SproutMapView extends TextFileView {
 
 	fitToView(animate = true): void {
 		if (!this.rendered) return;
+		this.openingFit = null;
 		this.viewport.fit(this.rendered.width, this.rendered.height, animate);
 	}
 
 	expandAll(): void {
 		if (this.collapsedIds.size === 0) return;
 		this.collapsedIds.clear();
-		this.renderMap();
+		this.redrawAt(null);
 		this.fitToView(true);
 	}
 
@@ -526,10 +671,8 @@ export class SproutMapView extends TextFileView {
 		for (const child of this.doc.root.children) {
 			if (child.children.length > 0) this.collapsedIds.add(child.id);
 		}
-		if (this.selectedId && this.isHiddenByCollapse(this.selectedId)) {
-			this.selectedId = this.doc.root.id;
-		}
-		this.renderMap();
+		this.restoreVisibleSelection();
+		this.redrawAt(null);
 		this.fitToView(true);
 	}
 
@@ -549,21 +692,8 @@ export class SproutMapView extends TextFileView {
 		new Notice(nodeId && nodeId !== this.doc.root.id ? t('noticeBranchCopied') : t('noticeMapCopied'));
 	}
 
-	async copyAsImage(): Promise<void> {
-		if (!this.rendered) return;
-		try {
-			const { svg, width, height } = buildStandaloneSvg(
-				this.rendered.svg,
-				this.contentEl,
-				this.style().nodeStyle,
-			);
-			const blob = await svgToPngBlob(svg, width, height, 2);
-			await copyPngBlobToClipboard(blob);
-			this.flashShareSuccess();
-			new Notice(t('noticeImageCopied'));
-		} catch {
-			new Notice(t('noticeImageCopyFailed'));
-		}
+	copyAsImage(): Promise<void> {
+		return this.prepareImage('copy');
 	}
 
 	private flashShareSuccess(): void {
@@ -583,16 +713,13 @@ export class SproutMapView extends TextFileView {
 
 	renderStatusBar(el: HTMLElement): void {
 		el.empty();
-		let totalNodes = 0;
-		walk(this.doc.root, (_n, depth) => {
-			if (depth === 0 && this.doc.mode === 'file') return;
-			totalNodes += 1;
-		});
+		const root = this.doc.root;
+		const desc = this.rendered?.stats.get(root.id) ?? indexSubtrees(root).get(root.id)!;
+		const totalNodes = desc.count + Number(this.doc.mode === 'item');
 		const selfTask =
 			this.doc.mode === 'item' && this.doc.root.task !== null && taskState(this.doc.root.task) !== 'cancelled'
 				? { done: taskState(this.doc.root.task) === 'done' ? 1 : 0, total: 1 }
 				: { done: 0, total: 0 };
-		const desc = descendantTaskStats(this.doc.root);
 		const tasksDone = selfTask.done + desc.done;
 		const tasksTotal = selfTask.total + desc.total;
 
@@ -605,33 +732,39 @@ export class SproutMapView extends TextFileView {
 		el.createSpan({ text: t(LAYOUT_LABEL_KEYS[this.getCurrentLayout()]) });
 	}
 
-	async exportAsPng(): Promise<void> {
-		if (!this.rendered) return;
-		try {
-			const { svg, width, height } = buildStandaloneSvg(
-				this.rendered.svg,
-				this.contentEl,
-				this.style().nodeStyle,
-			);
-			const blob = await svgToPngBlob(svg, width, height, 2);
-			await this.deliver(blob, 'png', t('noticePngExported'));
-		} catch {
-			new Notice(t('noticeExportFailed'));
-		}
+	exportAsPng(): Promise<void> {
+		return this.prepareImage('png');
 	}
 
-	async exportAsSvg(): Promise<void> {
-		if (!this.rendered) return;
+	exportAsSvg(): Promise<void> {
+		return this.prepareImage('svg');
+	}
+
+	private async prepareImage(format: 'copy' | 'png' | 'svg'): Promise<void> {
+		if (!this.rendered || this.exporting) return;
+		this.exporting = true;
+		const progress = Platform.isMobile ? new Notice(t('exportPreparing'), 0) : null;
+		const file = this.file;
 		try {
-			const { svg } = buildStandaloneSvg(
-				this.rendered.svg,
-				this.contentEl,
-				this.style().nodeStyle,
-			);
-			const blob = new Blob([svg], { type: 'image/svg+xml' });
-			await this.deliver(blob, 'svg', t('noticeSvgExported'));
-		} catch {
-			new Notice(t('noticeExportFailed'));
+			const svg = this.rendered.svg;
+			const style = this.style().nodeStyle;
+			const blob = format === 'svg'
+				? new Blob([buildStandaloneSvg(svg, this.contentEl, style).svg], { type: 'image/svg+xml' })
+				: await mapToPng(svg, this.contentEl, style, Platform.isMobile);
+			if (file !== this.file || !this.stageEl.isConnected) return;
+			if (format === 'copy') {
+				await copyPngBlobToClipboard(blob);
+				this.flashShareSuccess();
+				new Notice(t('noticeImageCopied'));
+			} else {
+				await this.deliver(blob, format, t(format === 'png' ? 'noticePngExported' : 'noticeSvgExported'));
+			}
+		} catch (error) {
+			new Notice(t(error instanceof PngSizeError ? 'noticePngTooLarge' :
+				format === 'copy' ? 'noticeImageCopyFailed' : 'noticeExportFailed'));
+		} finally {
+			progress?.hide();
+			this.exporting = false;
 		}
 	}
 
@@ -652,18 +785,62 @@ export class SproutMapView extends TextFileView {
 		}
 	}
 
+	private topicName(node: MapNode): string {
+		if (node === this.doc.root && this.doc.mode === 'file') return this.file?.basename ?? t('untitledNote');
+		return displayText(node.text, this.doc.references) || t('topicPlaceholder');
+	}
+
+	private locate(id: string): void {
+		const layout = this.rendered?.nodes.get(id);
+		if (!layout) return;
+		this.openingFit = null;
+		this.viewport.scale = Math.max(this.viewport.scale, Math.min(1, 13 / this.style().fontSize));
+		this.viewport.centerOn(layout.svgX, layout.svgY);
+	}
+
+	private updatePath(): void {
+		if (!Platform.isMobile || !this.focusMode || !this.focusBannerLabelEl) return;
+		const label = this.focusBannerLabelEl;
+		label.empty();
+		const chain = pathTo(this.doc.root, this.selectedId ?? this.doc.root.id) ?? [];
+		for (const node of chain) {
+			const name = this.topicName(node);
+			const btn = label.createEl('button', { text: name, attr: { type: 'button' } });
+			if (node.id === this.selectedId) btn.setAttribute('aria-current', 'location');
+			btn.addEventListener('click', () => {
+				this.selectNode(node.id, false);
+				this.locate(node.id);
+			});
+		}
+		label.scrollLeft = label.scrollWidth;
+	}
+
 	toggleFocusMode(force?: boolean): void {
 		const next = force !== undefined ? force : !this.focusMode;
 		if (next === this.focusMode) return;
 		this.focusMode = next;
 		if (next) this.activeTag = null;
 		this.refreshFocus();
+		if (!Platform.isMobile || !this.viewport) return;
+		if (next) {
+			const { width, height } = this.viewportEl.getBoundingClientRect();
+			const center = this.viewport.viewportToSvg(width / 2, height / 2);
+			this.focusOrigin = { ...center, scale: this.viewport.scale };
+			this.locate(this.selectedId ?? this.doc.root.id);
+		} else if (this.focusOrigin) {
+			this.viewport.scale = this.focusOrigin.scale;
+			this.viewport.centerOn(this.focusOrigin.x, this.focusOrigin.y);
+			this.focusOrigin = undefined;
+		}
 	}
 
 	toggleTagHighlight(tag: string | null): void {
 		const next = tag && this.activeTag?.toLowerCase() === tag.toLowerCase() ? null : tag;
 		this.activeTag = next;
-		if (next) this.focusMode = false;
+		if (next) {
+			this.focusMode = false;
+			this.focusOrigin = undefined;
+		}
 		this.refreshFocus();
 	}
 
@@ -687,6 +864,7 @@ export class SproutMapView extends TextFileView {
 
 	/** Changes this note's style; a null patch returns it to the defaults. */
 	async applyStyle(patch: Partial<MapStyle> | null): Promise<void> {
+		if (this.locked) return;
 		const before = this.getCurrentLayout();
 		await this.plugin.setStyleForFile(this.file?.path, patch);
 		if (this.getCurrentLayout() !== before) this.fitToView(true);
@@ -698,6 +876,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async cycleLayout(): Promise<void> {
+		if (this.locked) return;
 		const current = this.getCurrentLayout();
 		const idx = ALL_LAYOUTS.indexOf(current);
 		const next = ALL_LAYOUTS[(idx + 1) % ALL_LAYOUTS.length] ?? 'balanced';
@@ -726,9 +905,8 @@ export class SproutMapView extends TextFileView {
 		});
 		exitBtn.addEventListener('click', (evt) => {
 			evt.stopPropagation();
-			this.focusMode = false;
-			this.activeTag = null;
-			this.refreshFocus();
+			if (this.focusMode) this.toggleFocusMode(false);
+			else this.toggleTagHighlight(null);
 			this.viewportEl.focus({ preventScroll: true });
 		});
 	}
@@ -738,6 +916,8 @@ export class SproutMapView extends TextFileView {
 		this.focusBtnEl?.setAttribute('aria-pressed', String(this.focusMode));
 		const showBanner = this.focusMode || this.activeTag !== null;
 		this.focusBannerEl?.toggleClass('is-hidden', !showBanner);
+		this.headerBarEl?.toggleClass('sm-browsing', this.focusMode);
+		if (Platform.isMobile && this.focusMode) return this.updatePath();
 		if (this.focusBannerLabelEl) {
 			this.focusBannerLabelEl.setText(
 				this.activeTag ? `${t('tagFilterPrefix')}: #${this.activeTag}` : t('focusModeLabel'),
@@ -748,6 +928,7 @@ export class SproutMapView extends TextFileView {
 	private buildEmptyCta(): void {
 		this.emptyStateEl.empty();
 		this.emptyStateEl.createSpan({ text: t('emptyPrompt') });
+		this.emptyStateEl.createSpan({ cls: 'sm-empty-locked', text: t('readOnlyEmpty') });
 		const btn = new ButtonComponent(this.emptyStateEl)
 			.setCta().setClass('sprout-map-empty-btn').setButtonText(t('emptyAddBtn')).buttonEl;
 		btn.addEventListener('pointerdown', (evt) => {
@@ -758,6 +939,38 @@ export class SproutMapView extends TextFileView {
 			evt.stopPropagation();
 			this.triggerAddChild(this.doc.root.id);
 		});
+	}
+
+	private buildOverviewButton(): void {
+		const label = t('returnOverview');
+		const button = new ButtonComponent(this.viewportEl)
+			.setClass('sm-return-overview').setIcon('shrink')
+			.setTooltip(Platform.isMobile ? label : withKeys(label, ['Mod', '0']), { placement: 'left' }).buttonEl;
+		this.overviewBtn = button;
+		this.overviewState = 'hidden';
+		button.type = 'button';
+		button.dataset.overview = this.overviewState;
+		button.inert = true;
+		button.createSpan({ cls: 'sm-overview-label', text: t('mobileFit'), attr: { 'aria-hidden': 'true' } });
+		// Touch is handled on release alongside pan and pinch. Preserve the draft and search focus.
+		button.addEventListener('dblclick', evt => evt.stopPropagation());
+		button.addEventListener('click', evt => {
+			evt.stopPropagation();
+			if (this.viewport.hasPointers || this.drag || !button.isConnected || button.inert) return;
+			this.fitToView();
+		});
+	}
+
+	private updateOverviewButton(): void {
+		const button = this.overviewBtn;
+		if (!button) return;
+		const map = this.rendered;
+		const state = map ? this.viewport.overviewState(map.width, map.height, this.overviewState) : 'hidden';
+		if (this.overviewState === state) return;
+		this.overviewState = state;
+		if (state === 'hidden' && button === button.ownerDocument.activeElement) this.viewportEl.focus({ preventScroll: true });
+		button.inert = state === 'hidden';
+		button.dataset.overview = state;
 	}
 
 	private buildToolbar(): void {
@@ -775,7 +988,7 @@ export class SproutMapView extends TextFileView {
 			if (extraCls) button.buttonEl.addClass(...extraCls.split(' '));
 			button.onClick((evt) => {
 				evt.stopPropagation();
-				this.viewportEl.focus({ preventScroll: true });
+				if (button !== this.lockBtn) this.viewportEl.focus({ preventScroll: true });
 				onClick(evt);
 			});
 			return button;
@@ -783,8 +996,19 @@ export class SproutMapView extends TextFileView {
 		const separator = () => this.toolbarEl.createDiv({ cls: 'sprout-map-tool-sep sm-tool-wide' });
 
 		makeBtn(ICONS.search, withKeys(t('toolSearch'), ['Mod', 'F']), () => this.openSearch());
-		this.undoBtnEl = makeBtn(ICONS.undo, t('toolUndo'), () => this.undo()).buttonEl;
+		if (Platform.isMobile) {
+			const locate = makeBtn('compass', t('navigateMap'), () => {
+				const menu = new Menu();
+				this.addZoomItems(menu);
+				this.showMenuBelow(menu, locate);
+			}, 'sm-locate').buttonEl;
+			locate.setAttribute('aria-haspopup', 'menu');
+		}
+		this.undoBtnEl = makeBtn(ICONS.undo, t('toolUndo'), () => this.undo(), 'sm-undo').buttonEl;
 		this.undoBtnEl.disabled = true;
+		if (Platform.isMobile) {
+			this.redoBtnEl = makeBtn(ICONS.undo, t('mobileRedo'), () => this.redo(), 'sm-redo is-hidden').buttonEl;
+		}
 
 		separator();
 
@@ -803,7 +1027,7 @@ export class SproutMapView extends TextFileView {
 
 		this.focusBtnEl = makeBtn(ICONS.focus, withKeys(t('toolFocusMode'), ['Mod', 'Shift', 'F']), () => this.toggleFocusMode(), 'sm-tool-mid').buttonEl;
 		this.foldBtn = makeBtn(ICONS.collapse, t('toolCollapseAll'), () => this.toggleAllBranches(), 'sm-tool-mid');
-		this.styleBtnEl = makeBtn(ICONS.brush, t('toolStyle'), () => this.stylePanel.toggle(this.styleBtnEl)).buttonEl;
+		this.styleBtnEl = makeBtn(ICONS.brush, t('toolStyle'), () => this.stylePanel.toggle(this.styleBtnEl), 'sm-style-toggle').buttonEl;
 		this.styleBtnEl.setAttribute('aria-haspopup', 'dialog');
 		this.styleBtnEl.setAttribute('aria-expanded', 'false');
 
@@ -811,7 +1035,9 @@ export class SproutMapView extends TextFileView {
 
 		this.shareBtnEl = makeBtn(ICONS.share, t('toolExport'), () => this.openExportMenu(), 'sm-tool-wide').buttonEl;
 		this.shareBtnEl.setAttribute('aria-haspopup', 'menu');
-		this.moreBtnEl = makeBtn(ICONS.more, t('toolMapActions'), () => this.openMoreMenu()).buttonEl;
+		this.lockBtn = makeBtn(ICONS.unlock, t('lockMap'), () => this.toggleReadOnly(), 'sm-lock');
+		this.lockBtn.buttonEl.addEventListener('pointerdown', evt => evt.preventDefault());
+		this.moreBtnEl = makeBtn(ICONS.more, t(Platform.isMobile ? 'mobileMap' : 'toolMapActions'), () => this.openMoreMenu()).buttonEl;
 		this.moreBtnEl.setAttribute('aria-haspopup', 'menu');
 		this.updateFoldUi();
 	}
@@ -868,7 +1094,21 @@ export class SproutMapView extends TextFileView {
 		const menu = new Menu();
 		const hidden = (el: HTMLElement | undefined) => !!el && !el.isShown();
 		const sections: ((m: Menu) => void)[] = [];
-		if (hidden(this.zoomChipEl)) sections.push((m) => this.addZoomItems(m));
+		sections.push(m => this.addAccessItems(m));
+		const browsing = Platform.isMobile && (this.focusMode || this.activeTag);
+		if (browsing || (!this.locked && hidden(this.styleBtnEl))) {
+			sections.push(m => {
+				if (browsing) m.addItem(item => item.setTitle(t('toolSearch')).setIcon(ICONS.search).onClick(() => this.openSearch()));
+				if (this.locked) return;
+				if (browsing) {
+					m.addItem(item => item.setTitle(t('toolUndo')).setIcon(ICONS.undo)
+						.setDisabled(!this.undoStack.length).onClick(() => this.undo()));
+					if (this.redoStack.length) m.addItem(item => item.setTitle(t('mobileRedo')).setIcon('redo').onClick(() => this.redo()));
+				}
+				m.addItem(item => item.setTitle(t('toolStyle')).setIcon(ICONS.brush).onClick(() => this.stylePanel.toggle(this.moreBtnEl)));
+			});
+		}
+		if (!Platform.isMobile && hidden(this.zoomChipEl)) sections.push((m) => this.addZoomItems(m));
 		if (hidden(this.foldBtn?.buttonEl)) {
 			sections.push((m) => {
 				this.addFocusItem(m);
@@ -886,76 +1126,64 @@ export class SproutMapView extends TextFileView {
 	}
 	private buildMobileActionBar(): void {
 		this.mobileBarEl = this.contentEl.createDiv({ cls: 'sprout-map-mobile-bar' });
-
-		const addActionBtn = (icon: string, label: string, onClick: (evt: MouseEvent) => void): HTMLButtonElement => {
-			const button = new ButtonComponent(this.mobileBarEl).setClass('sprout-map-mobile-btn');
-			const btn = button.buttonEl;
-			btn.setAttribute('aria-label', label);
-			const iconEl = btn.createSpan({ cls: 'sprout-map-mobile-btn-icon' });
-			setIcon(iconEl, icon);
-			btn.createSpan({ cls: 'sprout-map-mobile-btn-label', text: label });
-			btn.addEventListener('pointerdown', (evt) => {
-				evt.preventDefault();
-				evt.stopPropagation();
-			});
-			button.onClick((evt) => {
-				evt.stopPropagation();
-				onClick(evt);
-			});
-			return btn;
-		};
-
-		addActionBtn(ICONS.edit, t('mobileEdit'), () => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.openInlineEditor(id, false);
+		if (!Platform.isMobile) return;
+		this.mobile = new MobileActions(this.mobileBarEl, this.viewportEl, (action, evt, id) => {
+			if (id === (this.selectedId ?? this.doc.root.id)) this.runMobileAction(action, evt);
 		});
-		addActionBtn(ICONS.child, t('mobileChild'), () => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.triggerAddChild(id);
-		});
-		addActionBtn(ICONS.plus, t('mobileSibling'), () => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.triggerAddSibling(id, false);
-		});
-		addActionBtn(ICONS.task, t('mobileTask'), () => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.toggleTask(id, false);
-		}).addClass('sm-secondary-action');
-		addActionBtn(ICONS.note, t('mobileNote'), () => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.openNotePopover(id);
-		}).addClass('sm-secondary-action');
-		this.mobileDeleteBtnEl = addActionBtn(ICONS.trash, t('mobileDelete'), () => {
-			if (this.selectedId) this.deleteNode(this.selectedId);
-		});
-		this.updateMobileDeleteState();
-		addActionBtn(ICONS.more, t('mobileMore'), (evt) => {
-			const id = this.selectedId ?? this.doc.root.id;
-			this.openContextMenu(evt, id);
-		});
+		this.updateMobileActions();
 	}
 
-
-	/** Set when the last render measured boxes while the pane was hidden; re-render on show. */
-	private renderedWhileHidden = false;
-
-	private updateHistoryUi(): void {
-		if (this.undoBtnEl) {
-			this.undoBtnEl.disabled = this.undoStack.length === 0;
+	private runMobileAction(action: MobileAction, evt: MouseEvent): void {
+		if (this.locked) return;
+		const id = this.selectedId ?? this.doc.root.id;
+		switch (action) {
+			case 'edit': return this.openInlineEditor(id, false);
+			case 'child': return this.triggerAddChild(id);
+			case 'sibling': return this.triggerAddSibling(id, false);
+			case 'task': return this.toggleTask(id, findNode(this.doc.root, id)?.task !== null);
+			case 'note': return this.openNotePopover(id);
+			case 'remove': return this.deleteNode(id);
+			case 'expand': case 'collapse': return this.toggleAllBranches();
+			case 'more': return this.openContextMenu(evt, id);
 		}
 	}
 
-	/** The central topic cannot be deleted. */
-	private updateMobileDeleteState(): void {
-		if (!this.mobileDeleteBtnEl) return;
-		this.mobileDeleteBtnEl.disabled = !this.selectedId || this.selectedId === this.doc.root.id;
+	private updateHistoryUi(): void {
+		this.mobile?.clearUndo();
+		if (this.undoBtnEl) this.undoBtnEl.disabled = this.locked || this.undoStack.length === 0;
+		this.redoBtnEl?.toggleClass('is-hidden', this.locked || this.redoStack.length === 0);
+	}
+
+	private updateMobileActions(): void {
+		if (!this.mobile) return;
+		const node = this.selectedId ? findNode(this.doc.root, this.selectedId) : this.doc.root;
+		if (!node) return;
+		const root = node === this.doc.root;
+		this.updatePath();
+		this.viewportEl.setAttribute('aria-label', this.topicName(node));
+		if (this.locked) return;
+		this.mobile.update({ id: node.id, root, virtual: root && this.doc.mode === 'file', task: node.task,
+			branch: node.children.length > 0, fold: this.foldBtn.buttonEl.disabled ? null :
+				this.foldBtn.buttonEl.dataset.fold === 'expand' ? 'expand' : 'collapse' });
+	}
+
+	private syncKeyboardInset(): void {
+		// Obsidian normally resizes the leaf itself. Reserve only the remaining occluded height.
+		if (!Platform.isMobile) return;
+		const visual = this.contentEl.win.visualViewport;
+		const editing = this.editor.isOpen() || this.notePopover.isOpen() || this.searchBar?.isOpen();
+		const overlap = editing && visual && visual.scale === 1
+			? Math.max(0, this.contentEl.getBoundingClientRect().bottom - visual.height - visual.offsetTop) : 0;
+		this.contentEl.setCssProps({ '--sm-keyboard-overlap': Math.ceil(overlap) + 'px' });
 	}
 
 	private updateMobileBarVisibility(): void {
 		if (!this.mobileBarEl) return;
 		const busy = this.editor.isOpen() || this.notePopover.isOpen() || this.imagePreview.isOpen() || this.stylePanel.isOpen();
-		this.mobileBarEl.toggleClass('is-hidden', busy);
+		if (busy) this.mobile?.clearUndo();
+		this.mobileBarEl.toggleClass('is-hidden', this.locked || busy || !!this.searchBar?.isOpen());
 		this.contentEl.toggleClass('sm-overlay-open', busy);
+		this.syncKeyboardInset();
 		this.updateStatusBarClearance();
 	}
 
@@ -1002,6 +1230,14 @@ export class SproutMapView extends TextFileView {
 	}
 	private bindEvents(): void {
 		const win = this.viewportEl.win;
+		let pressed: TouchAction | null = null;
+		let lastTouchOnTopic = -Infinity;
+		const cancelPress = () => {
+			pressed?.finish();
+			pressed = null;
+		};
+		this.cancelPress = cancelPress;
+		this.register(cancelPress);
 		// Wheel: smooth pan & pinch/Cmd-zoom.
 		this.registerDomEvent(
 			this.viewportEl,
@@ -1023,22 +1259,27 @@ export class SproutMapView extends TextFileView {
 		this.registerDomEvent(this.viewportEl, 'pointerdown', (evt: PointerEvent) => {
 			const rawTarget = evt.targetNode;
 			let target = rawTarget?.instanceOf(Element) ? rawTarget : rawTarget?.parentElement;
-			if (evt.pointerType === 'touch') {
-				// Chromium retargets a finger-sized contact to a nearby control (e.g. + instead of the
-				// collapse badge right above it). Trust the control under the contact centre instead.
-				const exact = this.viewportEl.ownerDocument.elementFromPoint(evt.clientX, evt.clientY);
-				if (exact && this.viewportEl.contains(exact) && exact.closest('[data-action]')) target = exact;
+			if (!target || this.emptyStateEl.contains(target)) return;
+			const overview = this.overviewBtn.contains(target);
+			if (overview) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (evt.pointerType !== 'touch') return;
 			}
-			if (!target) return;
-			if (this.emptyStateEl.contains(target)) return;
 
-			if (evt.pointerType === 'touch' && target.closest('.sprout-map-surface')) {
+			if (evt.pointerType === 'touch' && (overview || target.closest('.sprout-map-surface'))) {
 				evt.stopPropagation();
 				// Keep the stream alive if selection or editing replaces the original SVG target.
 				try {
 					this.viewportEl.setPointerCapture(evt.pointerId);
 				} catch {
 					// The browser may have already cancelled this pointer.
+				}
+				if (pressed && pressed.id !== evt.pointerId) {
+					const first = pressed;
+					cancelPress();
+					this.viewport.handoffPinch(first.id, first.lastX, first.lastY, evt);
+					return;
 				}
 				// A second finger may land on a node or action. Pinching takes priority over tapping it.
 				if (this.viewport.hasPointers) {
@@ -1047,16 +1288,52 @@ export class SproutMapView extends TextFileView {
 				}
 			}
 			if (evt.pointerType === 'touch' && this.drag?.pointerType === 'touch' && this.drag.pointerId !== evt.pointerId) {
+				this.lastNodeTap = null;
 				const first = this.drag;
 				this.endDrag(true);
 				this.viewport.handoffPinch(first.pointerId, first.lastX, first.lastY, evt);
 				return;
+			}
+			if (overview) {
+				this.lastNodeTap = null;
+				lastTouchOnTopic = evt.timeStamp;
+				pressed = new TouchAction(win, evt, this.overviewBtn, () => this.fitToView());
+				return;
+			}
+			if (evt.pointerType === 'touch' && target.closest('.sprout-map-surface')) {
+				const editing = this.editor.activeNodeId;
+				// While typing, a tap can finish the edit and select a topic, never trigger a second change.
+				const docked = Platform.isMobile && !!editing;
+				if (!docked) target = touchTarget(this.viewportEl, this.rendered, this.viewport, target, evt.clientX, evt.clientY);
+				lastTouchOnTopic = target.closest('g.pele-node') ? evt.timeStamp : -Infinity;
+				const action = docked ? null : this.quickAction(target);
+				if (action || editing || this.notePopover.isOpen()) {
+					evt.preventDefault();
+					this.lastNodeTap = null;
+					const nodeId = target.closest('g.pele-node')?.getAttribute('data-id');
+					const composing = this.editor.isComposing() || this.notePopover.isComposing();
+					pressed = new TouchAction(win, evt, action?.control ?? target, () => {
+						if (editing !== this.editor.activeNodeId || composing || this.editor.isComposing() || this.notePopover.isComposing()) return;
+						if (docked && nodeId === editing) return;
+						if (this.imagePreview.isOpen()) this.imagePreview.close(false);
+						if (this.notePopover.isOpen()) this.notePopover.saveAndClose();
+						this.editor.commitAndClose();
+						if (action && this.rendered?.nodes.has(action.id)) action.run();
+						else if (nodeId && this.rendered?.nodes.has(nodeId)) this.selectNode(nodeId, false);
+					}, action?.hold);
+					return;
+				}
 			}
 
 			// Image preview popover: clicking outside closes cleanly and lets the click continue.
 			if (this.imagePreview.isOpen()) {
 				if (this.imagePreview.containsTarget(target)) return;
 				this.imagePreview.close(false);
+			}
+
+			// Dismissing the reader must not consume the start of a mouse or pen pan.
+			if (this.locked && this.notePopover.isOpen() && !this.notePopover.containsTarget(target)) {
+				this.notePopover.cancelAndClose();
 			}
 
 			// Let the note popover handle clicks inside itself; clicking outside saves & closes cleanly.
@@ -1087,8 +1364,12 @@ export class SproutMapView extends TextFileView {
 			if (this.editor.isOpen()) {
 				if (this.editor.containsTarget(target)) return;
 				// Capture clicked element info before committing (commit may re-render the SVG).
-				const pendingAddId = target.closest('[data-action="add-child"]')?.getAttribute('data-id') ?? null;
-				const pendingCollapseId = target.closest('[data-action="toggle-collapse"]')?.getAttribute('data-id') ?? null;
+				if (Platform.isMobile && (this.editor.isComposing() || target.closest('g.pele-node')?.getAttribute('data-id') === this.editor.activeNodeId)) {
+					evt.preventDefault();
+					return;
+				}
+				const pendingAddId = Platform.isMobile ? null : target.closest('[data-action="add-child"]')?.getAttribute('data-id') ?? null;
+				const pendingCollapseId = Platform.isMobile ? null : target.closest('[data-action="toggle-collapse"]')?.getAttribute('data-id') ?? null;
 				const pendingNodeId = target.closest('g.pele-node')?.getAttribute('data-id') ?? null;
 				this.editor.commitAndClose();
 				if (evt.button !== 0) return;
@@ -1124,75 +1405,12 @@ export class SproutMapView extends TextFileView {
 			}
 			if (evt.button !== 0) return;
 
-			// Quick '+' add child button.
-			const addBtn = target.closest('[data-action="add-child"]');
-			if (addBtn) {
+			const action = this.quickAction(target);
+			if (action) {
 				evt.preventDefault();
 				evt.stopPropagation();
-				const id = addBtn.getAttribute('data-id');
-				if (id) this.triggerAddChild(id);
+				action.run();
 				return;
-			}
-
-			// Note indicator badge.
-			const noteBtn = target.closest('[data-action="edit-note"]');
-			if (noteBtn) {
-				evt.preventDefault();
-				evt.stopPropagation();
-				const id = noteBtn.getAttribute('data-id');
-				if (id) {
-					this.selectNode(id, false);
-					this.openNotePopover(id, noteBtn.hasAttribute('data-tail'));
-				}
-				return;
-			}
-
-			// Visual tag dot toggles Tag Highlight Mode.
-			const tagDot = target.closest('[data-action="highlight-tag"]');
-			if (tagDot) {
-				evt.preventDefault();
-				evt.stopPropagation();
-				const tag = tagDot.getAttribute('data-tag');
-				if (tag) this.toggleTagHighlight(tag);
-				return;
-			}
-
-			// Clicking an image icon opens the floating image preview.
-			const imgIcon = target.closest('svg.pele-icon[data-icon="image"], [data-action="preview-image"]');
-			if (imgIcon) {
-				const nodeEl = imgIcon.closest('g.pele-node');
-				const id = nodeEl?.getAttribute('data-id');
-				if (id) {
-					evt.preventDefault();
-					evt.stopPropagation();
-					this.selectNode(id, false);
-					this.openImagePreview(id);
-					return;
-				}
-			}
-
-			// Collapse / expand badge.
-			const collapseBtn = target.closest('[data-action="toggle-collapse"]');
-			if (collapseBtn) {
-				evt.preventDefault();
-				evt.stopPropagation();
-				const id = collapseBtn.getAttribute('data-id');
-				if (id) this.toggleCollapse(id);
-				return;
-			}
-
-			// Clicking a task icon toggles [ ] <-> [x] directly.
-			const taskIcon = target.closest('svg.pele-icon[data-icon^="task-"]');
-			if (taskIcon) {
-				const nodeEl = taskIcon.closest('g.pele-node');
-				const id = nodeEl?.getAttribute('data-id');
-				if (id) {
-					evt.preventDefault();
-					evt.stopPropagation();
-					this.selectNode(id, false);
-					this.toggleTask(id, true);
-					return;
-				}
 			}
 
 			const nodeEl = target.closest('g.pele-node');
@@ -1209,7 +1427,7 @@ export class SproutMapView extends TextFileView {
 				}
 
 				const alreadySelected = this.selectedId === id;
-				if (evt.pointerType !== 'touch') this.selectNode(id, false);
+				if (!this.locked && evt.pointerType !== 'touch') this.selectNode(id, false);
 				let longPressTimer: number | null = null;
 				if (evt.pointerType === 'touch') {
 					const cx = evt.clientX;
@@ -1217,6 +1435,7 @@ export class SproutMapView extends TextFileView {
 					longPressTimer = window.setTimeout(() => {
 						if (!this.drag || this.drag.nodeId !== id || this.drag.active) return;
 						this.drag.longPressFired = true;
+						if (Platform.isMobile) this.contentEl.win.navigator.vibrate?.(10);
 						this.drag.longPressTimer = null;
 						this.selectNode(id, false);
 						this.openContextMenuAt(cx, cy, id);
@@ -1227,13 +1446,15 @@ export class SproutMapView extends TextFileView {
 					previewIndex: this.previewIndex(target),
 					pointerId: evt.pointerId,
 					pointerType: evt.pointerType,
+					started: evt.timeStamp,
+					moved: false,
 					startX: evt.clientX,
 					startY: evt.clientY,
 					lastX: evt.clientX,
 					lastY: evt.clientY,
 					active: false,
-					canDrag: id !== this.doc.root.id && (evt.pointerType !== 'touch' || alreadySelected),
-					editOnRelease: alreadySelected,
+					canDrag: !this.locked && id !== this.doc.root.id && (evt.pointerType !== 'touch' || alreadySelected),
+					editOnRelease: !this.locked && alreadySelected,
 					selectAllOnRelease: evt.detail >= 2,
 					longPressFired: false,
 					longPressTimer,
@@ -1249,9 +1470,24 @@ export class SproutMapView extends TextFileView {
 		});
 
 		const trackPointer = (evt: PointerEvent) => {
+			if (pressed?.id === evt.pointerId) {
+				const tap = pressed;
+				if (evt.type === 'pointermove' && !tap.moved(evt)) return;
+				pressed = null;
+				tap.finish(evt);
+				if (evt.type === 'pointermove') {
+					this.viewport.startPan(evt, tap.x, tap.y);
+					this.viewport.movePan(evt);
+				}
+				return;
+			}
 			if (this.drag?.pointerId === evt.pointerId) {
 				if (evt.type === 'pointermove') this.handleDragMove(evt);
-				else this.endDrag(evt.type !== 'pointerup');
+				else {
+					if (evt.type === 'pointerup') this.drag.tracker?.move(evt.clientX, evt.clientY);
+					const moved = this.drag.moved || Math.hypot(evt.clientX - this.drag.startX, evt.clientY - this.drag.startY) >= TAP_SLOP;
+					this.endDrag(evt.type !== 'pointerup' || (!this.drag.active && moved && (this.locked || this.drag.pointerType === 'touch')));
+				}
 			} else if (evt.type === 'pointermove') {
 				this.viewport.movePan(evt);
 			} else {
@@ -1270,18 +1506,20 @@ export class SproutMapView extends TextFileView {
 			if (evt.target === this.viewportEl) trackPointer(evt);
 		});
 		this.registerDomEvent(win, 'blur', () => {
+			cancelPress();
 			this.endDrag(true);
 			this.viewport.resetPointers();
 		});
 
 		// Double-click: edit topic on node (using live hit-testing across SVG re-renders), or fit to view on empty canvas.
 		this.registerDomEvent(this.viewportEl, 'dblclick', (evt: MouseEvent) => {
-			if (this.editor.isOpen() || this.notePopover.isOpen()) return;
+			// Touch taps already run on pointerup. Chromium also synthesizes a dblclick after two taps.
+			if (evt.timeStamp - lastTouchOnTopic < 500 || this.editor.isOpen() || this.notePopover.isOpen() || this.imagePreview.isOpen()) return;
 			const liveTarget =
 				this.viewportEl.ownerDocument.elementFromPoint(evt.clientX, evt.clientY) ??
 				(evt.targetNode?.instanceOf(Element) ? evt.targetNode : null);
 			if (!liveTarget) return;
-			if (liveTarget.closest('[data-action]')) return;
+			if (liveTarget.closest('[data-action], svg.pele-icon')) return;
 			const nodeEl = liveTarget.closest('g.pele-node');
 			if (nodeEl) {
 				const id = nodeEl.getAttribute('data-id');
@@ -1289,7 +1527,8 @@ export class SproutMapView extends TextFileView {
 					evt.preventDefault();
 					evt.stopPropagation();
 					this.selectNode(id, false);
-					this.openInlineEditor(id, false, { selectAll: true });
+					if (this.locked) this.readTopic(id);
+					else this.openInlineEditor(id, false, { selectAll: true });
 				}
 				return;
 			}
@@ -1300,8 +1539,9 @@ export class SproutMapView extends TextFileView {
 		this.registerDomEvent(this.viewportEl, 'contextmenu', (evt: MouseEvent) => {
 			if (this.editor.containsTarget(evt.targetNode) || this.notePopover.containsTarget(evt.targetNode)) return;
 			evt.preventDefault();
-			if (this.drag?.pointerType === 'touch') return;
+			if (this.drag?.pointerType === 'touch' || pressed) return;
 			const target = evt.target as Element | null;
+			if (target?.closest('g.sm-tag')?.querySelector('title') && Platform.isMobile) return;
 			const nodeEl = target?.closest('g.pele-node');
 			const nodeId = nodeEl?.getAttribute('data-id') ?? null;
 			if (nodeId) this.selectNode(nodeId, false);
@@ -1369,6 +1609,11 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private handleKeydown(evt: KeyboardEvent): void {
+		if (this.drag) {
+			if (evt.key === 'Escape') this.endDrag(true);
+			evt.preventDefault();
+			return;
+		}
 		const mod = evt.metaKey || evt.ctrlKey;
 		const key = evt.key;
 		const validSelected =
@@ -1458,7 +1703,7 @@ export class SproutMapView extends TextFileView {
 		}
 		if (mod && key.toLowerCase() === 'x') {
 			evt.preventDefault();
-			if (currentId !== this.doc.root.id) {
+			if (!this.locked && currentId !== this.doc.root.id) {
 				void this.copyMarkdown(currentId);
 				this.deleteSelected();
 			}
@@ -1512,6 +1757,11 @@ export class SproutMapView extends TextFileView {
 			return;
 		}
 
+		if (this.locked && key !== '?') {
+			if (key === 'Backspace' || key === 'Delete' || key === 'Enter' || key === 'F2') evt.preventDefault();
+			return;
+		}
+
 		// Add child (Tab) / sibling (Enter).
 		if (key === 'Tab' && !mod) {
 			evt.preventDefault();
@@ -1558,9 +1808,52 @@ export class SproutMapView extends TextFileView {
 		}
 	}
 
-	private renderMap(): void {
+	/** Keep the same point on screen even when a reparse changes topic IDs. */
+	private redrawAt(id: string | null, previousId = id): void {
+		const previous = this.rendered;
+		const before = previousId && !this.needsFit ? previous?.nodes.get(previousId) : null;
+		this.renderMap(id === previousId);
+		if (before && id) {
+			if (this.renderPending && !this.needsFit && id === this.selectedId) {
+				this.deferredAnchor = { svgX: before.svgX, svgY: before.svgY };
+			} else this.restoreAnchor(before, id);
+		}
+		if (previous && this.rendered && previous !== this.rendered && previous.svg === this.rendered.svg) {
+			this.layoutAnimations = animateLayout(previous, this.rendered, id);
+		}
+	}
+
+	private restoreAnchor(before: { svgX: number; svgY: number }, id: string): void {
+		const after = this.rendered?.nodes.get(id);
+		if (!after) return;
+		const dx = (before.svgX - after.svgX) * this.viewport.scale;
+		const dy = (before.svgY - after.svgY) * this.viewport.scale;
+		if (dx || dy) this.viewport.panBy(dx, dy, false);
+	}
+
+	private stopLayoutMotion(): void {
+		for (const animation of this.layoutAnimations) animation.cancel();
+		this.layoutAnimations = [];
+	}
+
+	private renderMap(reuse = false): void {
 		if (!this.stageEl) return;
+		this.stopLayoutMotion();
 		this.lineIndex = null;
+		if (!this.viewportEl.isShown()) {
+			// Keep the latest model without letting commands or excerpts use an obsolete SVG.
+			if (!this.renderPending) {
+				if (this.isUntouchedFit()) this.needsFit = true;
+				this.excerpts.beginRender();
+				this.stageEl.empty();
+				this.rendered = null;
+				this.renderPending = true;
+			}
+			this.syncLinkedEditor();
+			this.scheduleTextCheck();
+			return;
+		}
+		this.renderPending = false;
 		// Avoid forcing a style flush between closing the editor and replacing the SVG.
 		this.fontFamily ??= getComputedStyle(this.viewportEl).fontFamily || 'sans-serif';
 
@@ -1577,7 +1870,7 @@ export class SproutMapView extends TextFileView {
 		}
 
 		const style = this.style();
-		this.renderedWhileHidden = !this.viewportEl.isShown();
+		if (style.layout !== 'balanced') this.balancedSplit = undefined;
 		this.excerpts.beginRender();
 		this.rendered = renderMindmapInto(this.stageEl, {
 			doc: this.doc,
@@ -1595,15 +1888,22 @@ export class SproutMapView extends TextFileView {
 			math: needsMath ? resolveObsidianMath : undefined,
 			fontFamily: this.fontFamily,
 			widths: this.widths,
+			previousSplit: this.balancedSplit,
+			previous: reuse && !needsMapRender(this.renderedStyle, style) ? this.rendered ?? undefined : undefined,
 			fontSize: style.fontSize,
 			maxNodeWidth: style.maxNodeWidth,
 			idPrefix: this.renderPrefix,
 		});
 
-		if (!this.renderedWhileHidden) void this.excerpts.refresh();
+		this.renderedStyle = { ...style };
+		if (style.layout === 'balanced') {
+			const nodes = this.rendered.nodes;
+			this.balancedSplit = this.doc.root.children.filter(child => nodes.get(child.id)?.side === 1).length;
+		}
+		void this.excerpts.refresh();
 		this.renderTagBar();
 		this.updateFoldUi();
-		this.updateMobileDeleteState();
+		this.updateMobileActions();
 		this.refreshSearch();
 		this.syncLinkedEditor();
 		this.plugin.syncActiveStatusBar();
@@ -1618,12 +1918,17 @@ export class SproutMapView extends TextFileView {
 			this.rendered.nodes.get(editingId)?.el.classList.add('sm-editing');
 		}
 
+		if (this.deferredAnchor && !this.needsFit && this.selectedId) {
+			this.restoreAnchor(this.deferredAnchor, this.selectedId);
+		}
+		this.deferredAnchor = undefined;
 		if (this.needsFit) {
 			const rect = this.viewportEl.getBoundingClientRect();
 			if (rect.width > 0 && rect.height > 0) {
 				this.fitInitialView();
 			}
 		}
+		this.updateOverviewButton();
 		this.scheduleTextCheck();
 	}
 
@@ -1761,7 +2066,7 @@ export class SproutMapView extends TextFileView {
 		if (!node || !layout) return;
 
 		this.editor.commitAndClose();
-		this.revealNode(nodeId);
+		if (!this.locked) this.revealNode(nodeId);
 		const anchor = this.noteAnchor(nodeId);
 		if (!anchor) return;
 		this.updateStatusBarClearance();
@@ -1770,8 +2075,10 @@ export class SproutMapView extends TextFileView {
 
 		const editTail = !!node.section && (tail || (!node.notes.some((l) => l.trim()) && node.section.tail.some((l) => l.trim())));
 		const notes = editTail && node.section ? [...node.section.tail] : node.notes;
+		if (this.locked && !notes.some(line => line.trim())) return;
 		this.notePopover.open({
 			nodeId,
+			readOnly: this.locked,
 			title: displayText(node.text, this.doc.references) || t('topicPlaceholder'),
 			notes,
 			preserveSpacing: !!node.section || !!node.sourceNotes,
@@ -1780,6 +2087,7 @@ export class SproutMapView extends TextFileView {
 			accentColor,
 			spellcheck: this.obsidianSpellcheck(),
 			onSave: (id, nextNotes) => {
+				if (this.locked) return;
 				const target = findNode(this.doc.root, id);
 				if (!target) return;
 				const changed =
@@ -1798,7 +2106,7 @@ export class SproutMapView extends TextFileView {
 			},
 		});
 		this.updateMobileBarVisibility();
-		if (Platform.isMobile) this.keepTopicBelowNoteSheet(nodeId);
+		if (Platform.isMobile && !this.locked) this.keepTopicBelowNoteSheet(nodeId);
 	}
 
 	/**
@@ -1832,7 +2140,7 @@ export class SproutMapView extends TextFileView {
 		if (ensureVisible) this.revealNode(id);
 		this.updateSearchCount();
 		this.syncLinkedEditor();
-		this.updateMobileDeleteState();
+		this.updateMobileActions();
 	}
 
 	private revealNode(id: string, animate = true): void {
@@ -1841,41 +2149,46 @@ export class SproutMapView extends TextFileView {
 		this.viewport.ensureVisible(layout.svgX, layout.svgY, layout.width, layout.height, animate);
 	}
 
-	private pushUndo(): void {
-		this.undoStack.push({
-			root: cloneTree(this.doc.root),
-			mode: this.doc.mode,
-			selectedId: this.selectedId,
-		});
+	private snapshot(): Snapshot {
+		return { root: cloneTree(this.doc.root), mode: this.doc.mode, selectedId: this.selectedId };
+	}
+
+	private pushUndo(before = this.snapshot()): void {
+		this.undoStack.push(before);
 		if (this.undoStack.length > 80) this.undoStack.shift();
 		this.redoStack = [];
 		this.updateHistoryUi();
 	}
 
-	private commitChange(task?: { id: string; previous: string | null }): void {
+	private commitChange(change?: { task: string; previous: string | null } | { node: MapNode; previous: string }, anchor = this.selectedId): void {
+		this.endDrag(true);
+		this.restoreVisibleSelection();
 		const serialized = serializeDoc(this.doc);
 		this.doc.references = serialized.text.includes(']:') ? linkDefinitions(serialized.text.split(this.doc.eol)) : undefined;
 		this.data = serialized.text;
 		this.lastSavedText = serialized.text;
 		this.requestSave();
 		this.updateHistoryUi();
-		if (task && this.rendered && updateTask(this.rendered, this.doc.root, task.id, task.previous)) {
+		const patched = change && this.rendered && ('task' in change
+			? updateTask(this.rendered, this.doc.root, change.task, change.previous)
+			: this.fontFamily && this.renderedStyle && patchPlainLabel(this.rendered, change.node, change.previous,
+				this.widths, this.renderedStyle.fontSize, this.fontFamily, this.renderedStyle.maxNodeWidth));
+		if (patched) {
+			this.updateMobileActions();
 			this.lineIndex = null;
+			this.refreshSearch();
 			this.syncLinkedEditor();
 			this.plugin.syncActiveStatusBar();
 			return;
 		}
-		this.renderMap();
+		this.redrawAt(anchor);
 	}
 
 	private undo(): void {
+		if (this.locked) return;
 		const snap = this.undoStack.pop();
 		if (!snap) return;
-		this.redoStack.push({
-			root: cloneTree(this.doc.root),
-			mode: this.doc.mode,
-			selectedId: this.selectedId,
-		});
+		this.redoStack.push(this.snapshot());
 		this.doc.root = snap.root;
 		this.doc.mode = snap.mode;
 		this.selectedId = snap.selectedId ?? this.doc.root.id;
@@ -1883,13 +2196,10 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private redo(): void {
+		if (this.locked) return;
 		const snap = this.redoStack.pop();
 		if (!snap) return;
-		this.undoStack.push({
-			root: cloneTree(this.doc.root),
-			mode: this.doc.mode,
-			selectedId: this.selectedId,
-		});
+		this.undoStack.push(this.snapshot());
 		this.doc.root = snap.root;
 		this.doc.mode = snap.mode;
 		this.selectedId = snap.selectedId ?? this.doc.root.id;
@@ -1897,22 +2207,40 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private triggerAddChild(parentId: string): void {
-		this.pushUndo();
-		this.collapsedIds.delete(parentId);
-		const created = addChildNode(this.doc, parentId, '');
-		if (!created) return;
-		this.selectedId = created.id;
-		this.commitChange();
-		this.openInlineEditor(created.id, true);
+		this.startDraft(parentId);
 	}
 
 	private triggerAddSibling(targetId: string, before: boolean): void {
-		this.pushUndo();
-		const created = addSiblingNode(this.doc, targetId, before, '');
+		this.startDraft(targetId, before);
+	}
+
+	private startDraft(anchor: string, siblingBefore?: boolean): void {
+		if (this.locked) return;
+		const before = this.snapshot();
+		const child = siblingBefore === undefined || anchor === this.doc.root.id;
+		const created = child ? addChildNode(this.doc, anchor) : addSiblingNode(this.doc, anchor, siblingBefore);
 		if (!created) return;
+		const folded = child && this.collapsedIds.delete(anchor) ? anchor : undefined;
+		// Cancelling a draft must also restore redo and any evicted oldest history entry.
+		this.draft = { id: created.id, before, undo: this.undoStack.slice(), redo: this.redoStack, folded };
+		this.pushUndo(before);
 		this.selectedId = created.id;
-		this.commitChange();
+		this.commitChange(undefined, anchor);
 		this.openInlineEditor(created.id, true);
+	}
+
+	private cancelDraft(id: string): void {
+		if (this.locked) return;
+		const draft = this.draft;
+		if (!draft || draft.id !== id || this.undoStack[this.undoStack.length - 1] !== draft.before) return;
+		this.draft = undefined;
+		this.doc.root = draft.before.root;
+		this.doc.mode = draft.before.mode;
+		this.selectedId = draft.before.selectedId;
+		if (draft.folded) this.collapsedIds.add(draft.folded);
+		this.undoStack = draft.undo;
+		this.redoStack = draft.redo;
+		this.commitChange();
 	}
 
 	private deleteSelected(): void {
@@ -1920,37 +2248,40 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private deleteNode(id: string): void {
-		if (id === this.doc.root.id) return;
-		this.pushUndo();
+		if (this.locked) return;
+		const node = findNode(this.doc.root, id);
+		if (!node || node === this.doc.root) return;
+		const before = this.snapshot();
 		const { deleted, nextSelectedId } = deleteNodeById(this.doc, id);
-		if (!deleted) {
-			this.undoStack.pop();
-			return;
-		}
+		if (!deleted) return;
+		this.pushUndo(before);
 		this.collapsedIds.delete(id);
 		this.selectedId = nextSelectedId;
 		this.commitChange();
 		this.revealNode(nextSelectedId);
+		this.mobile?.showUndo(1 + countDescendants(node), () => {
+			if (this.undoStack[this.undoStack.length - 1] === before) this.undo();
+		});
 	}
 
 	private reorderNode(id: string, delta: -1 | 1): void {
-		this.pushUndo();
-		if (!moveNodeAmongSiblings(this.doc, id, delta)) {
-			this.undoStack.pop();
-			return;
-		}
+		if (this.locked) return;
+		const before = this.snapshot();
+		if (!moveNodeAmongSiblings(this.doc, id, delta)) return;
+		this.pushUndo(before);
 		this.commitChange();
 		this.revealNode(id);
 	}
 
 	private toggleTask(id: string, checkboxClickOnly: boolean): void {
-		const previous = findNode(this.doc.root, id)?.task ?? null;
-		this.pushUndo();
-		if (!cycleNodeTask(this.doc, id, checkboxClickOnly)) {
-			this.undoStack.pop();
-			return;
-		}
-		this.commitChange({ id, previous });
+		if (this.locked) return;
+		const node = findNode(this.doc.root, id);
+		if (!node || (this.doc.mode === 'file' && node === this.doc.root)) return;
+		const previous = node.task;
+		const before = this.snapshot();
+		if (!cycleNodeTask(this.doc, id, checkboxClickOnly)) return;
+		this.pushUndo(before);
+		this.commitChange({ task: id, previous });
 	}
 
 	private toggleCollapse(id: string): void {
@@ -1963,11 +2294,14 @@ export class SproutMapView extends TextFileView {
 			this.collapsedIds.add(id);
 		}
 		this.searchUnfolded.delete(id);
-		this.renderMap();
-		this.revealNode(id);
+		this.restoreVisibleSelection();
+		this.redrawAt(id);
 	}
 
 	private async pasteFromClipboard(targetId: string): Promise<void> {
+		if (this.locked) return;
+		const version = this.accessVersion;
+		const doc = this.doc;
 		let clip = '';
 		try {
 			clip = await navigator.clipboard.readText();
@@ -1975,14 +2309,17 @@ export class SproutMapView extends TextFileView {
 			new Notice(t('noticeReadClipFailed'));
 			return;
 		}
+		if (this.locked || version !== this.accessVersion || doc !== this.doc) return;
 		const incoming = parseOutline(clip);
 		if (incoming.length === 0) return;
-		this.pushUndo();
-		this.collapsedIds.delete(targetId);
+		const before = this.snapshot();
 		const first = pasteSubtree(this.doc, targetId, incoming);
-		if (first) this.selectedId = first.id;
+		if (!first) return;
+		this.pushUndo(before);
+		this.collapsedIds.delete(targetId);
+		this.selectedId = first.id;
 		this.commitChange();
-		if (first) this.revealNode(first.id);
+		this.revealNode(first.id);
 	}
 
 	private openInlineEditor(
@@ -1990,19 +2327,27 @@ export class SproutMapView extends TextFileView {
 		isNew: boolean,
 		opts?: { seedText?: string; selectAll?: boolean },
 	): void {
+		if (this.locked) return;
 		const node = findNode(this.doc.root, nodeId);
 		const layout = this.rendered?.nodes.get(nodeId);
-		if (!node || !layout) return;
+		if (!node || !layout) {
+			// A backgrounded pane can defer rendering between two consecutive drafts.
+			if (isNew) this.cancelDraft(nodeId);
+			return;
+		}
 
-		// On mobile, shift the node into the upper third before focusing so the soft keyboard doesn't cover it.
+		// The mobile field stays docked while the map can still pan and zoom.
 		if (Platform.isMobile) {
-			this.viewport.centerInUpperHalf(layout.svgX, layout.svgY, false);
+			this.viewport.finishAnimation();
+			this.viewport.keepEditingTopicVisible(layout.svgX, layout.svgY, layout.width, layout.height);
 		} else {
 			if (isNew) this.revealNode(nodeId, false);
 			// The editor is outside the transformed SVG. Settle any previous keyboard pan first.
 			this.viewport.finishAnimation();
 		}
 
+		// The input overlay uses the final coordinates, even during a rapid edit after folding.
+		if (!isNew) this.stopLayoutMotion();
 		const isVirtualRoot = this.doc.mode === 'file' && nodeId === this.doc.root.id;
 		const existingText = isVirtualRoot ? (this.file?.basename ?? '') : node.text;
 		const initialText = opts?.seedText !== undefined ? opts.seedText : existingText;
@@ -2012,36 +2357,32 @@ export class SproutMapView extends TextFileView {
 		const accentColor =
 			layout.section >= 0 ? `var(--pele-series-${layout.section + 1})` : 'var(--interactive-accent)';
 
-		// Hide the underlying SVG node so there is only ONE clean frame while editing.
+		// The desktop field replaces the topic. The mobile dock keeps its map location highlighted.
 		layout.el.classList.add('sm-editing');
 
 		this.editor.open({
+			mobile: Platform.isMobile ? { host: this.contentEl, root: isRoot, virtual: isVirtualRoot } : undefined,
 			nodeId,
 			initialText,
 			isNew,
 			selectAll: opts?.selectAll ?? false,
 			x: pos.x,
 			y: pos.y,
-			minWidth: layout.width * scale,
-			maxWidth: Math.max(layout.width, this.style().maxNodeWidth + 48) * scale,
-			minHeight: layout.height * scale,
-			radius: (isRoot ? layout.height / 2 : Math.min(layout.height / 2, 16)) * scale,
-			fontSize: this.style().fontSize * scale,
+			minWidth: Platform.isMobile ? 184 : layout.width * scale,
+			maxWidth: Platform.isMobile ? 340 : Math.max(layout.width, this.style().maxNodeWidth + 48) * scale,
+			minHeight: Platform.isMobile ? 44 : layout.height * scale,
+			radius: Platform.isMobile ? 12 : (isRoot ? layout.height / 2 : Math.min(layout.height / 2, 16)) * scale,
+			fontSize: this.style().fontSize * (Platform.isMobile ? 1 : scale),
 			fontWeight: isRoot ? '650' : layout.el.classList.contains('sm-depth-1') ? '560' : '400',
 			accentColor,
 			onCommit: (id, value, action) => {
-				this.updateMobileBarVisibility();
 				void this.handleEditCommit(id, value, isNew, isVirtualRoot, action);
+				this.updateMobileBarVisibility();
 			},
 			onCancel: (id, created) => {
 				this.rendered?.nodes.get(id)?.el.classList.remove('sm-editing');
 				this.updateMobileBarVisibility();
-				if (created) {
-					const { nextSelectedId } = deleteNodeById(this.doc, id);
-					this.undoStack.pop();
-					this.selectedId = nextSelectedId;
-					this.commitChange();
-				}
+				if (created) this.cancelDraft(id);
 			},
 		});
 		this.updateMobileBarVisibility();
@@ -2052,8 +2393,9 @@ export class SproutMapView extends TextFileView {
 		value: string,
 		isNew: boolean,
 		isVirtualRoot: boolean,
-		action: 'done' | 'add-child' | 'add-sibling',
+		action: EditAction,
 	): Promise<void> {
+		if (this.locked) return;
 		if (isVirtualRoot) {
 			if (value && this.file && value !== this.file.basename) {
 				const folder = this.file.parent?.path;
@@ -2077,15 +2419,16 @@ export class SproutMapView extends TextFileView {
 		if (!node) return;
 
 		if (isNew && value === '') {
-			const { nextSelectedId } = deleteNodeById(this.doc, nodeId);
-			this.undoStack.pop();
-			this.selectedId = nextSelectedId;
-			this.commitChange();
+			const parent = action === 'parent' ? parentOf(this.doc.root, nodeId) : null;
+			this.cancelDraft(nodeId);
+			if (parent) this.selectNode(parent.id, true);
 			this.viewportEl.focus({ preventScroll: true });
 			return;
 		}
+		if (isNew) this.draft = undefined;
 
-		const changed = value !== node.text;
+		const previous = node.text;
+		const changed = value !== previous;
 		if (changed) {
 			if (!isNew) this.pushUndo();
 			node.text = value;
@@ -2097,8 +2440,12 @@ export class SproutMapView extends TextFileView {
 		} else if (action === 'add-sibling') {
 			this.triggerAddSibling(nodeId, false);
 		} else {
-			if (changed) this.commitChange();
+			if (changed) this.commitChange({ node, previous });
 			else this.rendered?.nodes.get(nodeId)?.el.classList.remove('sm-editing');
+			if (action === 'parent') {
+				const parent = parentOf(this.doc.root, nodeId);
+				if (parent) this.selectNode(parent.id, true);
+			}
 			this.viewportEl.focus({ preventScroll: true });
 		}
 	}
@@ -2106,7 +2453,7 @@ export class SproutMapView extends TextFileView {
 	private syncEditorPosition(): void {
 		const activeId = this.editor.activeNodeId;
 		const layout = activeId ? this.rendered?.nodes.get(activeId) : undefined;
-		if (layout) {
+		if (!Platform.isMobile && layout) {
 			const pos = this.viewport.svgToViewport(layout.svgX, layout.svgY);
 			this.editor.reposition(pos.x, pos.y);
 		}
@@ -2123,29 +2470,58 @@ export class SproutMapView extends TextFileView {
 		return { x: pos.x, top: pos.y - half, bottom: pos.y + half };
 	}
 
+	private quickAction(target: Element): { id: string; control: Element; run: () => void; hold?: () => void } | null {
+		const id = target.closest('g.pele-node')?.getAttribute('data-id');
+		const control = target.closest('[data-action], svg.pele-icon');
+		if (!id || !control) return null;
+		const icon = control.getAttribute('data-icon');
+		if (this.locked && icon?.startsWith('task-')) return null;
+		if (icon?.startsWith('task-')) return { id, control, run: () => {
+			this.selectNode(id, false);
+			this.toggleTask(id, true);
+		} };
+		const action = control.getAttribute('data-action');
+		if (icon === 'image' || action === 'preview-image') return { id, control, run: () => {
+			this.selectNode(id, false);
+			this.openImagePreview(id);
+		} };
+		if (action === 'toggle-collapse') return { id, control, run: () => this.toggleCollapse(id) };
+		if (action === 'add-child') return { id, control, run: () => this.triggerAddChild(id) };
+		if (action === 'edit-note') return { id, control, run: () => {
+			this.selectNode(id, false);
+			this.openNotePopover(id, control.hasAttribute('data-tail'));
+		} };
+		const tag = control.getAttribute('data-tag');
+		if (action === 'highlight-tag' && tag) return { id, control, run: () => this.toggleTagHighlight(tag),
+			hold: control.querySelector('title') ? () => { new Notice('#' + tag); } : undefined };
+		return null;
+	}
+
 	private handleDragMove(evt: PointerEvent): void {
 		const drag = this.drag;
 		if (!drag || drag.longPressFired) return;
 		drag.lastX = evt.clientX;
 		drag.lastY = evt.clientY;
 		const dist = Math.hypot(evt.clientX - drag.startX, evt.clientY - drag.startY);
-		if (dist >= 8 && drag.longPressTimer !== null) {
-			window.clearTimeout(drag.longPressTimer);
+		if (dist >= TAP_SLOP) {
+			drag.moved = true;
+			if (drag.longPressTimer !== null) window.clearTimeout(drag.longPressTimer);
 			drag.longPressTimer = null;
 		}
-		if (!drag.canDrag) {
-			if (drag.pointerType === 'touch' && dist >= 8) {
-				this.endDrag(true);
-				this.lastNodeTap = null;
-				this.viewport.startPan(evt, drag.startX, drag.startY);
-				this.viewport.movePan(evt);
-			}
-			return;
-		}
-		const threshold = drag.pointerType === 'touch' ? 14 : 8;
 		if (!drag.active) {
-			if (dist < threshold) return;
+			if (drag.pointerType === 'touch' || this.locked) {
+				const intent = touchIntent(dist, evt.timeStamp - drag.started, drag.canDrag);
+				if (intent === 'wait') return;
+				if (intent === 'pan') {
+					this.endDrag(true);
+					this.lastNodeTap = null;
+					this.viewport.startPan(evt, drag.startX, drag.startY);
+					this.viewport.movePan(evt);
+					return;
+				}
+			} else if (!drag.canDrag || dist < TAP_SLOP) return;
 			drag.active = true;
+			if (Platform.isMobile && drag.pointerType === 'touch') this.contentEl.win.navigator.vibrate?.(10);
 			const draggedNode = findNode(this.doc.root, drag.nodeId);
 			const ghost = this.viewportEl.createDiv({
 				cls: 'sprout-map-drag-ghost',
@@ -2153,46 +2529,70 @@ export class SproutMapView extends TextFileView {
 			});
 			drag.ghostEl = ghost;
 			this.rendered?.nodes.get(drag.nodeId)?.el.classList.add('sm-dragging');
+			const targets = moveTargets(this.doc, drag.nodeId);
+			drag.tracker = new BranchDrag(this.viewportEl, this.viewport, () => this.rendered,
+				(x, y) => this.previewMove(drag, targets, x, y), id => this.collapsedIds.has(id), id => {
+					this.collapsedIds.delete(id);
+					this.redrawAt(id);
+					this.stopLayoutMotion();
+				});
 		}
-
-		const rect = this.viewportEl.getBoundingClientRect();
-		drag.ghostEl?.setCssProps({
-			'--sm-ghost-x': `${Math.round(evt.clientX - rect.left + 12)}px`,
-			'--sm-ghost-y': `${Math.round(evt.clientY - rect.top - 14)}px`,
-		});
-
-		// Hit-test target node under pointer.
-		const hit = this.findDropTarget(evt.clientX, evt.clientY, drag.nodeId);
-		if (hit !== drag.dropTargetId) {
-			if (drag.dropTargetId) {
-				this.rendered?.nodes.get(drag.dropTargetId)?.el.classList.remove('sm-drop-target');
-			}
-			drag.dropTargetId = hit;
-			if (hit) {
-				this.rendered?.nodes.get(hit)?.el.classList.add('sm-drop-target');
-			}
-		}
+		drag.tracker?.move(evt.clientX, evt.clientY);
 	}
 
-	private findDropTarget(clientX: number, clientY: number, dragId: string): string | null {
-		const el = this.viewportEl.ownerDocument.elementFromPoint(clientX, clientY);
-		const nodeEl = el?.closest('g.pele-node');
-		const targetId = nodeEl?.getAttribute('data-id');
-		if (!targetId || targetId === dragId) return null;
-		const dragged = findNode(this.doc.root, dragId);
-		if (!dragged) return null;
-		// Disallow dropping onto own descendant.
-		let descendant = false;
-		walk(dragged, (n) => {
-			if (n.id === targetId) descendant = true;
+	private previewMove(drag: DragState, targets: Map<string, MapNode>, x: number, y: number): string | null {
+		const rect = this.viewportEl.getBoundingClientRect();
+		const touch = drag.pointerType === 'touch';
+		drag.ghostEl?.setCssProps({
+			'--sm-ghost-x': Math.round(x - rect.left + (touch ? 0 : 12)) + 'px',
+			'--sm-ghost-y': Math.round(y - rect.top + (touch ? (y - rect.top < 72 ? 38 : -64) : -14)) + 'px',
 		});
-		return descendant ? null : targetId;
+		const el = this.viewportEl.ownerDocument.elementFromPoint(x, y)?.closest('g.pele-node');
+		const id = el && this.stageEl.contains(el) ? el.getAttribute('data-id') : null;
+		const hit = id && targets.has(id) ? id : null;
+		if (hit !== drag.dropTargetId) {
+			if (drag.dropTargetId) this.rendered?.nodes.get(drag.dropTargetId)?.el.classList.remove('sm-drop-target');
+			drag.dropTargetId = hit;
+			const target = hit && targets.get(hit);
+			const source = findNode(this.doc.root, drag.nodeId);
+			if (source) drag.ghostEl?.setText(target ? '→ ' + this.topicName(target) : this.topicName(source));
+		}
+		this.rendered?.nodes.get(drag.nodeId)?.el.classList.add('sm-dragging');
+		if (hit) el?.classList.add('sm-drop-target');
+		return hit;
+	}
+
+	private moveBranch(source: string, destination: string): boolean {
+		if (this.locked) return false;
+		const before = this.snapshot();
+		if (!reparentNode(this.doc, source, destination)) return false;
+		this.pushUndo(before);
+		for (const ancestor of pathTo(this.doc.root, destination) ?? []) this.collapsedIds.delete(ancestor.id);
+		this.selectedId = source;
+		this.commitChange(undefined, destination);
+		this.revealNode(source);
+		return true;
+	}
+
+	private chooseParent(source: string): void {
+		if (this.locked) return;
+		const doc = this.doc;
+		const targets = moveTargets(doc, source);
+		if (!targets.size) {
+			new Notice(t('moveUnavailable'));
+			return;
+		}
+		this.destination = chooseDestination(this.app, doc, this.file?.basename ?? t('untitledNote'), targets, id => {
+			if (this.doc === doc && this.selectedId === source && this.stageEl.isConnected) this.moveBranch(source, id);
+		}, () => { this.destination = undefined; });
 	}
 
 	private endDrag(cancelled: boolean): void {
 		const drag = this.drag;
 		if (!drag) return;
 		this.drag = null;
+		drag.tracker?.stop();
+		for (const id of drag.tracker?.opened ?? []) this.collapsedIds.add(id);
 
 		if (drag.longPressTimer !== null) {
 			window.clearTimeout(drag.longPressTimer);
@@ -2207,23 +2607,18 @@ export class SproutMapView extends TextFileView {
 
 		if (drag.longPressFired) return;
 
-		if (!cancelled && drag.active && drag.dropTargetId) {
-			this.pushUndo();
-			if (reparentNode(this.doc, drag.nodeId, drag.dropTargetId)) {
-				this.collapsedIds.delete(drag.dropTargetId);
-				this.selectedId = drag.nodeId;
-				this.commitChange();
-				this.revealNode(drag.nodeId);
-			} else {
-				this.undoStack.pop();
-				this.updateHistoryUi();
+		if (drag.active) {
+			if (!cancelled && drag.dropTargetId && this.moveBranch(drag.nodeId, drag.dropTargetId)) return;
+			if (drag.tracker?.opened.size) {
+				this.renderMap(true);
+				drag.tracker.restorePosition();
 			}
 			return;
 		}
 
 		// Tap/click release on a node (rapid double-click on unselected node OR second click on selected node).
 		if (!cancelled && !drag.active) {
-			if (drag.pointerType === 'touch') this.selectNode(drag.nodeId, false);
+			if (this.locked || drag.pointerType === 'touch') this.selectNode(drag.nodeId, false);
 			if (drag.previewIndex !== undefined) {
 				this.lastNodeTap = null;
 				this.openBlockPreview(drag.nodeId, drag.previewIndex);
@@ -2236,6 +2631,10 @@ export class SproutMapView extends TextFileView {
 				now - this.lastNodeTap.time < 420;
 			if (isDoubleTap || drag.editOnRelease) {
 				this.lastNodeTap = null;
+				if (this.locked) {
+					if (drag.pointerType === 'touch') this.readTopic(drag.nodeId);
+					return;
+				}
 				this.openInlineEditor(drag.nodeId, false, {
 					selectAll: isDoubleTap || drag.selectAllOnRelease,
 				});
@@ -2245,13 +2644,22 @@ export class SproutMapView extends TextFileView {
 		}
 	}
 
+	private readTopic(id: string): void {
+		const layout = this.rendered?.nodes.get(id);
+		if (!layout) return;
+		const available = this.viewportEl.clientWidth - 40;
+		const scale = Math.min(1.4, available / layout.width);
+		this.viewport.scale = Math.max(this.viewport.scale, scale);
+		this.locate(id);
+	}
+
 	private eventLink(node: MapNode, evt?: MouseEvent) {
 		const part = (evt?.target as Element | null)?.closest?.('[data-sm-link]');
 		return linkAt(node.text, Number(part?.getAttribute('data-sm-link') ?? 0), this.doc.references);
 	}
 
-	private openNodeLink(node: MapNode, evt?: MouseEvent): boolean {
-		const link = this.eventLink(node, evt);
+	private openNodeLink(node: MapNode, evt?: MouseEvent, index?: number): boolean {
+		const link = index === undefined ? this.eventLink(node, evt) : linkAt(node.text, index, this.doc.references);
 		if (!link) return false;
 		if (link.linktext && this.file) {
 			void this.app.workspace.openLinkText(link.linktext, this.file.path, evt ? Keymap.isModEvent(evt) : false);
@@ -2291,41 +2699,48 @@ export class SproutMapView extends TextFileView {
 			const img = node && !isVirtualRoot ? topicImage(node, this.doc.references) : null;
 			const nodeTags = node && !isVirtualRoot ? topicInline(node, this.doc.references).tags : [];
 
-			menu.addItem((item) =>
-				item
-					.setTitle(isVirtualRoot ? t('ctxRenameNote') : t('ctxEditTopic'))
-					.setIcon(ICONS.edit)
-					.onClick(() => this.deferAfterMenu(() => this.openInlineEditor(nodeId, false))),
-			);
-			menu.addItem((item) =>
-				item
-					.setTitle(t('ctxAddChild'))
-					.setIcon(ICONS.child)
-					.onClick(() => this.deferAfterMenu(() => this.triggerAddChild(nodeId))),
-			);
-			if (!isRoot) {
+			if (this.locked) {
+				if (node && (node.notes.some(l => l.trim()) || node.section?.tail.some(l => l.trim()))) {
+					menu.addItem(item => item.setTitle(t('viewNote')).setIcon(ICONS.note)
+						.onClick(() => this.deferAfterMenu(() => this.openNotePopover(nodeId))));
+				}
+			} else {
 				menu.addItem((item) =>
 					item
-						.setTitle(t('ctxAddSibling'))
-						.setIcon(ICONS.plus)
-						.onClick(() => this.deferAfterMenu(() => this.triggerAddSibling(nodeId, false))),
+						.setTitle(isVirtualRoot ? t('ctxRenameNote') : t('ctxEditTopic'))
+						.setIcon(ICONS.edit)
+						.onClick(() => this.deferAfterMenu(() => this.openInlineEditor(nodeId, false))),
 				);
-			}
+				menu.addItem((item) =>
+					item
+						.setTitle(t('ctxAddChild'))
+						.setIcon(ICONS.child)
+						.onClick(() => this.deferAfterMenu(() => this.triggerAddChild(nodeId))),
+				);
+				if (!isRoot) {
+					menu.addItem((item) =>
+						item
+							.setTitle(t('ctxAddSibling'))
+							.setIcon(ICONS.plus)
+							.onClick(() => this.deferAfterMenu(() => this.triggerAddSibling(nodeId, false))),
+					);
+				}
 
-			if (!isVirtualRoot) {
-				menu.addSeparator();
-				menu.addItem((item) =>
-					item
-						.setTitle(node && (node.notes.some((l) => l.trim()) || node.section?.tail.some((l) => l.trim())) ? t('ctxEditNote') : t('ctxAddNote'))
-						.setIcon(ICONS.note)
-						.onClick(() => this.deferAfterMenu(() => this.openNotePopover(nodeId))),
-				);
-				menu.addItem((item) =>
-					item
-						.setTitle(node?.task === null ? t('ctxConvertTask') : t('ctxCycleTask'))
-						.setIcon(ICONS.task)
-						.onClick(() => this.toggleTask(nodeId, false)),
-				);
+				if (!isVirtualRoot) {
+					menu.addSeparator();
+					menu.addItem((item) =>
+						item
+							.setTitle(node && (node.notes.some((l) => l.trim()) || node.section?.tail.some((l) => l.trim())) ? t('ctxEditNote') : t('ctxAddNote'))
+							.setIcon(ICONS.note)
+							.onClick(() => this.deferAfterMenu(() => this.openNotePopover(nodeId))),
+					);
+					menu.addItem((item) =>
+						item
+							.setTitle(node?.task === null ? t('ctxConvertTask') : t('ctxCycleTask'))
+							.setIcon(ICONS.task)
+							.onClick(() => this.toggleTask(nodeId, false)),
+					);
+				}
 			}
 
 			if (!isRoot) {
@@ -2359,7 +2774,9 @@ export class SproutMapView extends TextFileView {
 				);
 			}
 
-			if (!isRoot) {
+			if (!this.locked && !isRoot) {
+				menu.addItem(item => item.setTitle(t('moveTo')).setIcon('move-right')
+					.onClick(() => this.chooseParent(nodeId)));
 				menu.addItem((item) =>
 					item
 						.setTitle(t('ctxMoveUp'))
@@ -2390,15 +2807,19 @@ export class SproutMapView extends TextFileView {
 							.onClick(() => this.openImagePreview(nodeId)),
 					);
 				}
-				if (link) {
-					menu.addItem((item) =>
-						item
-							.setTitle(t('ctxOpenLink'))
-							.setIcon(ICONS.external)
-							.onClick(() => {
-								if (node) this.openNodeLink(node, evt);
-							}),
-					);
+				if (link && node) {
+					const links = Platform.isMobile ? topicInline(node, this.doc.references).tokens.filter(token => token.link) : [];
+					if (links.length > 1) {
+						links.forEach((token, i) => {
+							const target = token.link?.linktext ?? token.link?.url ?? '';
+							const title = token.text && token.text !== target ? token.text + ' · ' + target : target;
+							menu.addItem(item => item.setTitle(title).setIcon(ICONS.external)
+								.onClick(() => { this.openNodeLink(node, undefined, i); }));
+						});
+					} else {
+						menu.addItem(item => item.setTitle(t('ctxOpenLink')).setIcon(ICONS.external)
+							.onClick(() => { this.openNodeLink(node, evt); }));
+					}
 				}
 			}
 
@@ -2424,17 +2845,12 @@ export class SproutMapView extends TextFileView {
 				);
 			}
 
-			if (!isRoot) {
+			if (!this.locked && !isRoot) {
 				menu.addSeparator();
-				menu.addItem((item) =>
-					item
-						.setTitle(t('ctxDeleteTopic'))
-						.setIcon(ICONS.trash)
-						.onClick(() => {
-							this.selectedId = nodeId;
-							this.deleteSelected();
-						}),
-				);
+				const count = node && node.children.length ? 1 + countDescendants(node) : 1;
+				const title = Platform.isMobile && count > 1
+					? `${t('mobileDeleteBranch')} (${tCount(count, 'mobileTopic', 'mobileTopics')})` : t('ctxDeleteTopic');
+				menu.addItem(item => item.setTitle(title).setIcon(ICONS.trash).onClick(() => this.deleteNode(nodeId)));
 			}
 		} else {
 			this.addMapActions(menu);
@@ -2443,7 +2859,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private addMapActions(menu: Menu): void {
-		menu.addItem((item) =>
+		this.addAccessItems(menu);
+		if (!this.locked) menu.addItem((item) =>
 			item
 				.setTitle(t('ctxAddMainBranch'))
 				.setIcon(ICONS.plus)
@@ -2463,11 +2880,17 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private addZoomItems(menu: Menu): void {
+		if (Platform.isMobile) {
+			menu.addItem(item => item.setTitle(t('locateRoot')).setIcon('house')
+				.onClick(() => this.locate(this.doc.root.id)));
+			menu.addItem(item => item.setTitle(t('locateSelected')).setIcon('locate-fixed')
+				.onClick(() => this.locate(this.selectedId ?? this.doc.root.id)));
+		}
 		menu.addItem((item) => item.setTitle(t('toolZoomIn')).setIcon(ICONS.plus)
 			.onClick(() => this.viewport.zoomBy(1.18, true)));
 		menu.addItem((item) => item.setTitle(t('toolZoomOut')).setIcon(ICONS.minus)
 			.onClick(() => this.viewport.zoomBy(0.84, true)));
-		menu.addItem((item) => item.setTitle(t('ctxFitView')).setIcon(ICONS.fit)
+		menu.addItem((item) => item.setTitle(t('ctxFitView')).setIcon('shrink')
 			.onClick(() => this.fitToView(true)));
 		menu.addItem((item) => item.setTitle(t('zoomActual')).setIcon(ICONS.actualSize)
 			.onClick(() => this.viewport.zoomTo(1, true)));
@@ -2568,7 +2991,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private updateZoomLabel(scale: number): void {
-		const text = `${Math.round(scale * 100)}%`;
+		const text = scale < 0.005 ? '<1%' : `${Math.round(scale * 100)}%`;
 		if (this.zoomLabelEl && this.zoomLabelEl.textContent !== text) {
 			this.zoomLabelEl.setText(text);
 			this.zoomChipEl.setAttribute('aria-label', `${t('toolZoom')} ${text}`);
@@ -2589,17 +3012,20 @@ export class SproutMapView extends TextFileView {
 		const wasOpen = this.searchBar.isOpen();
 		this.headerBarEl.addClass('is-searching');
 		this.searchBar.open();
+		this.updateMobileBarVisibility();
 		if (!wasOpen && this.searchBar.query.trim()) this.runSearch(this.searchBar.query);
 	}
 
 	private closeSearch(restoreFocus = true): void {
 		if (!this.searchBar?.isOpen()) return;
 		this.searchBar.close();
+		this.updateMobileBarVisibility();
 		this.headerBarEl.removeClass('is-searching');
+		this.updatePath();
 		this.searchHits = [];
 		this.searchIndex = -1;
 		// The branch leading to where the search stopped stays open; the others fold again.
-		if (this.refoldSearch(this.selectedId)) this.renderMap();
+		if (this.refoldSearch(this.selectedId)) this.redrawAt(this.selectedId);
 		else this.paintSearchHits();
 		if (restoreFocus) this.viewportEl.focus({ preventScroll: true });
 	}
@@ -2609,7 +3035,7 @@ export class SproutMapView extends TextFileView {
 		this.searchHits = findTopics(this.doc, query);
 		this.searchIndex = -1;
 		if (this.searchHits.length === 0) {
-			if (this.refoldSearch(this.selectedId)) this.renderMap();
+			if (this.refoldSearch(this.selectedId)) this.redrawAt(this.selectedId);
 			else this.paintSearchHits();
 			return;
 		}
@@ -2636,9 +3062,10 @@ export class SproutMapView extends TextFileView {
 				changed = true;
 			}
 		}
-		if (changed) this.renderMap();
+		if (changed) this.renderMap(true);
 		else this.paintSearchHits();
 		this.selectNode(id, true);
+		if (Platform.isMobile) this.locate(id);
 	}
 
 	/** Folds the branches the search opened again, except those leading to `keepId`. */
@@ -2729,6 +3156,7 @@ export class SproutMapView extends TextFileView {
 		this.searchHits = nextHit ? [nextHit] : [];
 		this.searchIndex = nextHit ? 0 : -1;
 		this.selectedId = (this.selectedId ? remap(this.selectedId, true) : null) ?? this.doc.root.id;
+		this.restoreVisibleSelection();
 		if (this.linkedSent?.id) this.linkedSent.id = remap(this.linkedSent.id, true);
 	}
 
@@ -2758,18 +3186,9 @@ export class SproutMapView extends TextFileView {
 		this.linkedSent = { id, line };
 	}
 
-	private isHiddenByCollapse(nodeId: string): boolean {
-		let cur: MapNode | null = findNode(this.doc.root, nodeId);
-		if (!cur) return true;
-		const seen = new Set<string>();
-		walk(this.doc.root, (n) => {
-			if (n.id === this.doc.root.id) return;
-			if (this.collapsedIds.has(n.id)) {
-				for (const c of n.children) {
-					walk(c, (desc) => seen.add(desc.id));
-				}
-			}
-		});
-		return seen.has(nodeId);
+	private restoreVisibleSelection(): void {
+		if (!this.selectedId || !this.collapsedIds.size) return;
+		const path = pathTo(this.doc.root, this.selectedId);
+		this.selectedId = path?.find(node => this.collapsedIds.has(node.id))?.id ?? (path ? this.selectedId : this.doc.root.id);
 	}
 }

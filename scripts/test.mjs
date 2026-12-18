@@ -43,6 +43,7 @@ const obsidianStubPlugin = {
 				export class TFile {}
 				export class MarkdownView {}
 				export class Menu {}
+				export class SuggestModal { setPlaceholder() {} open() {} onClose() {} close() { this.onClose(); } }
 				export class Notice {}
 				export const Keymap = {};
 				export const editorInfoField = {};

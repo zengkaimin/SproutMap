@@ -1,4 +1,5 @@
-import { setIcon } from 'obsidian';
+import { Platform, setIcon } from 'obsidian';
+import { t } from '../i18n';
 import { ICONS } from '../ui/icons';
 
 export interface ImagePreviewOptions {
@@ -54,9 +55,12 @@ export class ImagePreviewPopover {
 
 		const header = wrap.createDiv({ cls: 'sprout-map-image-header' });
 		header.createSpan({ cls: 'sprout-map-image-title', text: options.alt });
+		const zoom = Platform.isMobile ? header.createEl('button', {
+			cls: 'sprout-map-note-close', attr: { type: 'button', 'aria-label': t('imageZoom') },
+		}) : null;
 		const closeBtn = header.createEl('button', {
 			cls: 'sprout-map-note-close',
-			attr: { type: 'button' },
+			attr: { type: 'button', 'aria-label': t('searchClose') },
 		});
 		setIcon(closeBtn, ICONS.close);
 		closeBtn.addEventListener('click', (evt) => {
@@ -65,11 +69,24 @@ export class ImagePreviewPopover {
 		});
 
 		const body = wrap.createDiv({ cls: 'sprout-map-image-body' });
-		body.createEl('img', {
+		const image = body.createEl('img', {
 			cls: 'sprout-map-image-el',
 			attr: { src: options.src, alt: options.alt },
 		});
 
+		image.addEventListener('error', () => {
+			image.remove();
+			zoom?.remove();
+			body.createSpan({ text: t('imageError'), attr: { role: 'status' } });
+		});
+		if (zoom) {
+			setIcon(zoom, 'zoom-in');
+			zoom.addEventListener('click', () => {
+				const large = body.classList.toggle('sm-image-large');
+				setIcon(zoom, large ? ICONS.fit : 'zoom-in');
+				zoom.setAttribute('aria-label', t(large ? 'imageFit' : 'imageZoom'));
+			});
+		}
 		this.wrapEl = wrap;
 	}
 

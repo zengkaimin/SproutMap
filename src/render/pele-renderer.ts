@@ -6,7 +6,8 @@ import type { MathResolver } from 'pele/core';
 import mindmap from 'pele/diagrams/mindmap';
 import { t } from '../i18n';
 import { topicInline, topicImage, type NodeImage } from '../model/inline';
-import { countDescendants, descendantTaskStats, pathTo, taskState } from '../model/tree';
+import { indexSubtrees, pathTo, taskState, type SubtreeStats } from '../model/tree';
+import { reuseTopics, type CachedTopic, type MeasuredBox } from './node-cache';
 import { MapDoc, MapNode } from '../model/types';
 import type { BranchShapeId, BranchStyleId, LayoutId, NodeStyleId, SpacingId } from '../settings';
 import { type BoxSize, type LabelPart, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
@@ -32,9 +33,8 @@ const STATIC_ICONS: Record<string, string> = {
 	// MindNode circular task iconography matching the circular parent progress ring.
 	'task-custom': '<circle cx="12" cy="12" r="10" stroke-width="1.5"/>',
 	'task-cancelled': '<circle cx="12" cy="12" r="9" stroke-width="1.5"/><path d="M7 12h10"/>',
-	'task-open': '<circle cx="12" cy="12" r="8.5" stroke-width="1.9"/>',
-	'task-done':
-		'<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="M8.2 12.3l2.5 2.5 5.1-5.3" stroke="var(--pele-bg, #ffffff)" stroke-width="2.2"/>',
+	'task-open': buildProgressIconSvg(0, 1),
+	'task-done': buildProgressIconSvg(1, 1),
 	image:
 		'<rect x="3" y="4" width="18" height="16" rx="3" stroke-width="1.8"/><circle cx="8.8" cy="9.5" r="1.6" fill="currentColor" stroke="none"/><path d="M21 15.5l-4.4-4.4a1.4 1.4 0 0 0-2 0L7.5 18.2" stroke-width="1.8"/>',
 	link: '<path d="M10 13a5 5 0 0 0 7.54.54l2.5-2.5a5 5 0 0 0-7.07-7.07l-1.4 1.4"/><path d="M14 11a5 5 0 0 0-7.54-.54l-2.5 2.5a5 5 0 0 0 7.07 7.07l1.4-1.4"/>',
@@ -66,6 +66,8 @@ export interface RenderParams {
 	queueExcerpt?: QueueExcerpt;
 	fontFamily: string;
 	widths: LabelWidths;
+	previousSplit?: number;
+	previous?: RenderedMap;
 	fontSize: number;
 	maxNodeWidth: number;
 	idPrefix: string;
@@ -88,6 +90,8 @@ export interface NodeLayout {
 	/** Branch section index (0..7) or -1 for root. */
 	section: number;
 	el: SVGGElement;
+	cache?: CachedTopic;
+	edge?: SVGPathElement;
 	/** Where the selected-topic + sits, relative to the node center, and its ghost-branch stub. */
 	addHandle?: AddHandleSpec;
 }
@@ -201,6 +205,7 @@ export interface RenderedMap {
 	rootOffsetX: number;
 	rootOffsetY: number;
 	nodes: Map<string, NodeLayout>;
+	stats: Map<string, SubtreeStats>;
 }
 
 interface FlatEntry {
@@ -208,6 +213,7 @@ interface FlatEntry {
 	parentId: string | null;
 	depth: number;
 	isVirtualRoot: boolean;
+	edge?: SVGPathElement;
 	progressDone: number;
 	progressTotal: number;
 	hasNote: boolean;
@@ -219,6 +225,7 @@ interface FlatEntry {
 
 function buildSkeleton(
 	root: MapNode,
+	subtrees: ReadonlyMap<string, SubtreeStats>,
 	collapsedIds: ReadonlySet<string>,
 	isVirtualRoot: boolean,
 	refs?: MapDoc['references'],
@@ -229,7 +236,7 @@ function buildSkeleton(
 	const visit = (node: MapNode, parentId: string | null, depth: number) => {
 		const indent = '  '.repeat(depth + 1);
 		lines.push(`${indent}${node.id}[x]`);
-		const stats = descendantTaskStats(node);
+		const stats = subtrees.get(node.id)!;
 		const isVirt = depth === 0 && isVirtualRoot;
 		const inline = isVirt ? null : topicInline(node, refs);
 		entries.push({
@@ -395,9 +402,12 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		idPrefix,
 	} = params;
 	const isVirtualRoot = doc.mode === 'file';
-	const { source, entries } = buildSkeleton(doc.root, collapsedIds, isVirtualRoot, doc.references);
+	const stats = indexSubtrees(doc.root);
+	const { source, entries } = buildSkeleton(doc.root, stats, collapsedIds, isVirtualRoot, doc.references);
+	const keys = new Map<string, string>();
 
-	const labels = new RichLabels(hostEl.ownerDocument, idPrefix, fontSize, fontFamily, maxNodeWidth, math, doc.references);
+	const measurer = params.widths.begin(hostEl.ownerDocument, fontFamily);
+	const labels = new RichLabels(params.widths, idPrefix, fontSize, maxNodeWidth, math, doc.references);
 	const model = parse(source) as unknown as PeleMindmapModel;
 	const entryById = new Map<string, FlatEntry>();
 	for (const entry of entries) entryById.set(entry.mapNode.id, entry);
@@ -418,12 +428,17 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		pNode.class = nodeClasses(entry, collapsedIds, focusedIds);
 		const icon = iconFor(entry);
 		if (icon) pNode.icon = icon;
+		// Preview callbacks, MathJax and vault URLs belong to this render only.
+		if (!previews.length && !entry.image && !entry.hasNote && !node.text.includes('$') &&
+			!(doc.references?.size && node.text.includes('['))) {
+			keys.set(node.id, JSON.stringify([entry.isVirtualRoot ? fileTitle : node.text, node.task, pNode.class, icon]));
+		}
 	});
 
 	const PADDING = 68;
 	const isCompact = layout === 'compact';
 	const result = render(model, {
-		measurer: params.widths.begin(hostEl.ownerDocument, fontFamily),
+		measurer,
 		fontFamily,
 		fontSize,
 		padding: PADDING,
@@ -436,18 +451,27 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		math: labels.resolver,
 		config: { mindmap: { maxNodeWidth } },
 	});
-	params.widths.finish();
 
 	const parser = new DOMParser();
 	const parsedDoc = parser.parseFromString(result.svg, 'image/svg+xml');
-	const imported = hostEl.ownerDocument.importNode(parsedDoc.documentElement, true) as unknown as SVGSVGElement;
+	let imported = hostEl.ownerDocument.importNode(parsedDoc.documentElement, true) as unknown as SVGSVGElement;
+	const previous = params.previous;
+	const reused = previous ? reuseTopics(imported, previous, keys) : null;
 
 	labels.mount(imported);
+	params.widths.finish();
 	if (focusedIds) imported.classList.add('sm-focus-mode');
 	imported.setAttribute('data-layout', layout);
 
-	hostEl.empty();
-	hostEl.appendChild(imported);
+	if (previous) {
+		const svg = previous.svg;
+		for (const name of ['viewBox', 'width', 'height', 'class']) svg.setAttribute(name, imported.getAttribute(name) ?? '');
+		svg.replaceChildren(...Array.from(imported.childNodes));
+		imported = svg;
+	} else {
+		hostEl.empty();
+		hostEl.appendChild(imported);
+	}
 
 	// Inspect Pele's top-level root translation group.
 	const rootGroup = imported.querySelector(':scope > g[transform]');
@@ -460,10 +484,18 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	const nodeGroups = imported.querySelectorAll<SVGGElement>('g.pele-node');
 
 	// Pass 1: Measure every Pele-rendered node box before adding decorative overlays.
-	const measuredBoxes = new Map<string, BoxSize & { rx: number; hasRect: boolean }>();
+	let rightBranches = 0;
+	const measuredBoxes = new Map<string, MeasuredBox>();
 	nodeGroups.forEach((nodeEl) => {
 		const id = nodeEl.getAttribute('data-id');
 		if (!id) return;
+		if (layout === 'balanced' && params.previousSplit !== undefined && entryById.get(id)?.depth === 1 &&
+			parseTranslate(nodeEl.getAttribute('transform')).x > 0) rightBranches++;
+		const cached = reused?.get(id);
+		if (cached) {
+			measuredBoxes.set(id, cached);
+			return;
+		}
 		const existingRect = nodeEl.querySelector<SVGRectElement>(':scope > rect');
 		if (existingRect) {
 			const width = Number.parseFloat(existingRect.getAttribute('width') ?? '80') || 80;
@@ -502,7 +534,8 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	const customSideByNode = new Map<string, -1 | 0 | 1>();
 	const peleLaidOut = layout === 'balanced' || layout === 'compact';
 
-	if (!peleLaidOut || spacing !== 'normal') {
+	const stabilize = layout === 'balanced' && params.previousSplit !== undefined && rightBranches !== params.previousSplit;
+	if (!peleLaidOut || spacing !== 'normal' || stabilize) {
 		let sizes: ReadonlyMap<string, BoxSize> = measuredBoxes;
 		if (peleLaidOut) {
 			// Re-spacing must start from the boxes Pele spaced, not the larger hit boxes drawn around text.
@@ -519,7 +552,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 			sizes = recoverPeleBoxes(doc.root, layout, collapsedIds, placed,
 				(id) => textHeights.get(id) ?? Math.round(fontSize * 1.5));
 		}
-		const computed = computeCustomLayout(doc.root, layout, sizes, collapsedIds, spacing);
+		const computed = computeCustomLayout(doc.root, layout, sizes, collapsedIds, spacing, params.previousSplit);
 		nodeGroups.forEach((nodeEl) => {
 			const id = nodeEl.getAttribute('data-id');
 			if (!id) return;
@@ -562,6 +595,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	allEdges.forEach((edgeEl, idx) => {
 		const entry = entries[idx + 1];
 		if (!entry) return;
+		entry.edge = edgeEl;
 		edgeEl.setAttribute('data-child-id', entry.mapNode.id);
 		if (entry.parentId) edgeEl.setAttribute('data-parent-id', entry.parentId);
 		edgeEl.setAttribute('data-depth', String(entry.depth));
@@ -656,80 +690,8 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		}
 		const branchColor = section >= 0 ? `var(--pele-series-${section + 1})` : 'var(--interactive-accent)';
 
-		// Color task checkboxes & progress rings harmoniously with their branch.
-		const branchIcon = nodeEl.querySelector<SVGSVGElement>(
-			'svg.pele-icon[data-icon^="progress:"], svg.pele-icon[data-icon^="task-"]',
-		);
-		if (branchIcon) {
-			branchIcon.setAttribute('color', branchColor);
-			if (taskState(entry.mapNode.task) === 'custom') {
-				const glyph = createSvgEl(ownerDoc, 'text', {
-					x: 12, y: 17, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 650, fill: 'currentColor', stroke: 'none',
-				});
-				glyph.textContent = entry.mapNode.task;
-				branchIcon.appendChild(glyph);
-			}
-		}
-
-		const { width, height, rx, hasRect } = boxInfo;
-
-		if (!hasRect) {
-			const leafBg = createSvgEl(ownerDoc, 'rect', {
-				class: 'sm-leaf-bg',
-				x: -width / 2,
-				y: -height / 2,
-				width,
-				height,
-				rx,
-			});
-			nodeEl.insertBefore(leafBg, nodeEl.firstChild);
-
-			if (nodeStyle === 'organic' && entry.depth > 0) {
-				const lineY = height / 2 - 2;
-				const lineHalf = isHorizontalLayout ? width / 2 : Math.max(12, width / 2 - 6);
-				const underline = createSvgEl(ownerDoc, 'line', {
-					class: 'sm-underline',
-					x1: -lineHalf,
-					y1: lineY,
-					x2: lineHalf,
-					y2: lineY,
-					stroke: branchColor,
-				});
-				nodeEl.appendChild(underline);
-			}
-		}
-
-		// Selection / drop-target focus ring.
-		const ringPad = entry.depth === 0 ? 5 : 4;
-		const ring = createSvgEl(ownerDoc, 'rect', {
-			class: 'sm-ring',
-			x: -(width / 2 + ringPad),
-			y: -(height / 2 + ringPad),
-			width: width + ringPad * 2,
-			height: height + ringPad * 2,
-			rx: rx + ringPad * 0.75,
-		});
-		nodeEl.insertBefore(ring, nodeEl.firstChild);
-
-
-		// Light note mark just outside the top-right corner, clear of the rounded border.
-		if (entry.hasNote) {
-			const noteX = width / 2 + 1.5;
-			const noteY = -height / 2 - 1.5;
-			const noteG = createSvgEl(ownerDoc, 'g', {
-				class: 'sm-note-btn',
-				'data-action': 'edit-note',
-				'data-id': id,
-				transform: `translate(${noteX}, ${noteY})`,
-			});
-			noteG.appendChild(createSvgEl(ownerDoc, 'circle', { class: 'sm-hit-area', r: 11 }));
-			noteG.appendChild(
-				createSvgEl(ownerDoc, 'path', {
-					d: 'M-2.8-2.2h5.6M-2.8 0h5.6M-2.8 2.2h3.6',
-				}),
-			);
-			nodeEl.appendChild(noteG);
-		}
+		const { width, height } = boxInfo;
+		if (!reused?.has(id)) decorateTopic(ownerDoc, nodeEl, entry, boxInfo, branchColor, nodeStyle, isHorizontalLayout);
 
 		// Collapse dot at the start of the topic's child branches, in the branch color. Expanded it
 		// shows on hover or selection; collapsed it becomes an outlined count of hidden topics.
@@ -747,7 +709,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 				'data-id': id,
 				color: branchColor,
 			});
-			const hiddenCount = isCollapsed ? countDescendants(entry.mapNode) : null;
+			const hiddenCount = isCollapsed ? stats.get(id)!.count : null;
 			const geo = collapseGeometry(axis, hiddenCount);
 			({ tail, tailHit } = geo);
 			toggleG.appendChild(createSvgEl(ownerDoc, 'circle', { class: 'sm-hit-area', r: geo.hit }));
@@ -792,8 +754,10 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		if (section >= 0) nodeEl.setAttribute('data-section', String(section));
 		nodeEl.setAttribute('data-side', String(side));
 
+		const key = keys.get(id);
 		nodes.set(id, {
 			id,
+			cache: key ? { key, box: boxInfo } : undefined,
 			x: pos.x,
 			y: pos.y,
 			svgX: rootOffset.x + pos.x,
@@ -803,6 +767,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 			side,
 			section,
 			el: nodeEl,
+			edge: entry.edge,
 			addHandle,
 		});
 	});
@@ -819,7 +784,88 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		rootOffsetX: rootOffset.x,
 		rootOffsetY: rootOffset.y,
 		nodes,
+		stats,
 	};
+}
+
+function decorateTopic(
+	ownerDoc: Document, nodeEl: SVGGElement, entry: FlatEntry, boxInfo: MeasuredBox,
+	branchColor: string, nodeStyle: NodeStyleId, isHorizontalLayout: boolean,
+): void {
+	const id = entry.mapNode.id;
+	// Color task checkboxes & progress rings harmoniously with their branch.
+	const branchIcon = nodeEl.querySelector<SVGSVGElement>(
+		'svg.pele-icon[data-icon^="progress:"], svg.pele-icon[data-icon^="task-"]',
+	);
+	if (branchIcon) {
+		branchIcon.setAttribute('color', branchColor);
+		if (taskState(entry.mapNode.task) === 'custom') {
+			const glyph = createSvgEl(ownerDoc, 'text', {
+				x: 12, y: 17, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 650, fill: 'currentColor', stroke: 'none',
+			});
+			glyph.textContent = entry.mapNode.task;
+			branchIcon.appendChild(glyph);
+		}
+	}
+
+	const { width, height, rx, hasRect } = boxInfo;
+
+	if (!hasRect) {
+		const leafBg = createSvgEl(ownerDoc, 'rect', {
+			class: 'sm-leaf-bg',
+			x: -width / 2,
+			y: -height / 2,
+			width,
+			height,
+			rx,
+		});
+		nodeEl.insertBefore(leafBg, nodeEl.firstChild);
+
+		if (nodeStyle === 'organic' && entry.depth > 0) {
+			const lineY = height / 2 - 2;
+			const lineHalf = isHorizontalLayout ? width / 2 : Math.max(12, width / 2 - 6);
+			const underline = createSvgEl(ownerDoc, 'line', {
+				class: 'sm-underline',
+				x1: -lineHalf,
+				y1: lineY,
+				x2: lineHalf,
+				y2: lineY,
+				stroke: branchColor,
+			});
+			nodeEl.appendChild(underline);
+		}
+	}
+
+	// Selection / drop-target focus ring.
+	const ringPad = entry.depth === 0 ? 5 : 4;
+	const ring = createSvgEl(ownerDoc, 'rect', {
+		class: 'sm-ring',
+		x: -(width / 2 + ringPad),
+		y: -(height / 2 + ringPad),
+		width: width + ringPad * 2,
+		height: height + ringPad * 2,
+		rx: rx + ringPad * 0.75,
+	});
+	nodeEl.insertBefore(ring, nodeEl.firstChild);
+
+	// Light note mark just outside the top-right corner, clear of the rounded border.
+	if (entry.hasNote) {
+		const noteX = width / 2 + 1.5;
+		const noteY = -height / 2 - 1.5;
+		const noteG = createSvgEl(ownerDoc, 'g', {
+			class: 'sm-note-btn',
+			'data-action': 'edit-note',
+			'data-id': id,
+			transform: `translate(${noteX}, ${noteY})`,
+		});
+		noteG.appendChild(createSvgEl(ownerDoc, 'circle', { class: 'sm-hit-area', r: 11 }));
+		noteG.appendChild(
+			createSvgEl(ownerDoc, 'path', {
+				d: 'M-2.8-2.2h5.6M-2.8 0h5.6M-2.8 2.2h3.6',
+			}),
+		);
+		nodeEl.appendChild(noteG);
+	}
 }
 
 // Selection changes never affect Pele layout. Keep the same node groups and move the + handle.
@@ -893,8 +939,14 @@ export function updateTask(map: RenderedMap, root: MapNode, id: string, previous
 	if (!((before === 'open' && after === 'done') || (before === 'done' && after === 'open'))) return false;
 	const parser = new DOMParser();
 	for (const node of [task, ...chain]) {
-		if (node !== task && node.task !== null) continue;
-		const group = map.nodes.get(node.id)?.el;
+		const layout = map.nodes.get(node.id);
+		if (layout) layout.cache = undefined;
+		if (node !== task) {
+			const stats = map.stats.get(node.id)!;
+			stats.done += after === 'done' ? 1 : -1;
+			if (node.task !== null) continue;
+		}
+		const group = layout?.el;
 		const icon = group?.querySelector<SVGSVGElement>('svg.pele-icon');
 		if (!group || !icon) return false;
 		let name: string;
@@ -902,7 +954,7 @@ export function updateTask(map: RenderedMap, root: MapNode, id: string, previous
 			name = 'task-' + after;
 			group.classList.replace('sm-task-' + before, 'sm-task-' + after);
 		} else {
-			const { done, total } = descendantTaskStats(node);
+			const { done, total } = map.stats.get(node.id)!;
 			name = `progress:${done}:${total}`;
 			group.classList.toggle('sm-progress-complete', done === total);
 		}

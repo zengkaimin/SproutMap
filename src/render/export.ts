@@ -1,5 +1,16 @@
 import type { NodeStyleId } from '../settings';
 
+export class PngSizeError extends Error {}
+
+/** Bound both canvas memory and long, narrow outlines. Below 0.5× prefer the vector export. */
+export function pngSize(width: number, height: number, mobile: boolean) {
+	const edge = mobile ? 8192 : 16384;
+	const pixels = (mobile ? 8 : 16) * 1024 * 1024;
+	const scale = Math.min(2, edge / width, edge / height, Math.sqrt(pixels / (width * height)));
+	if (!(width > 0 && height > 0 && scale >= 0.5)) throw new PngSizeError();
+	return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function readVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
@@ -15,6 +26,7 @@ export function buildStandaloneSvg(
 	svgEl: SVGSVGElement,
 	containerEl: HTMLElement,
 	nodeStyle: NodeStyleId,
+	raster?: { width: number; height: number },
 ): { svg: string; width: number; height: number } {
 	const styles = getComputedStyle(containerEl);
 	const bg = readVar(styles, '--background-primary', '#ffffff');
@@ -85,6 +97,11 @@ export function buildStandaloneSvg(
 	const width = Number.parseFloat(clone.getAttribute('width') ?? '800') || 800;
 	const height = Number.parseFloat(clone.getAttribute('height') ?? '500') || 500;
 	clone.setAttribute('xmlns', SVG_NS);
+	// Bound the SVG decoder's intrinsic size too. Its viewBox and artwork stay in map units.
+	if (raster) {
+		clone.setAttribute('width', String(raster.width));
+		clone.setAttribute('height', String(raster.height));
+	}
 
 	const doc = svgEl.ownerDocument;
 	const styleEl = doc.createElementNS(SVG_NS, 'style');
@@ -146,9 +163,11 @@ export function buildStandaloneSvg(
 	};
 }
 
-/** Rasterizes a standalone SVG string to a high-DPI PNG Blob. */
-export async function svgToPngBlob(svgString: string, width: number, height: number, scale = 2): Promise<Blob> {
-	const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgString)}`;
+/** Both clipboard and download must preflight before cloning or decoding the SVG. */
+export async function mapToPng(svg: SVGSVGElement, container: HTMLElement, style: NodeStyleId, mobile: boolean): Promise<Blob> {
+	const size = pngSize(Number(svg.getAttribute('width')), Number(svg.getAttribute('height')), mobile);
+	const standalone = buildStandaloneSvg(svg, container, style, size);
+	const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(standalone.svg);
 	const img = new Image();
 	await new Promise<void>((resolve, reject) => {
 		img.onload = () => resolve();
@@ -157,12 +176,11 @@ export async function svgToPngBlob(svgString: string, width: number, height: num
 	});
 
 	const canvas = createEl('canvas');
-	canvas.width = Math.max(1, Math.round(width * scale));
-	canvas.height = Math.max(1, Math.round(height * scale));
+	canvas.width = size.width;
+	canvas.height = size.height;
 	const ctx = canvas.getContext('2d');
 	if (!ctx) throw new Error('Canvas 2D context unavailable.');
-	ctx.scale(scale, scale);
-	ctx.drawImage(img, 0, 0, width, height);
+	ctx.drawImage(img, 0, 0, size.width, size.height);
 
 	return new Promise<Blob>((resolve, reject) => {
 		canvas.toBlob((blob) => {

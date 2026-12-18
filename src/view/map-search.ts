@@ -22,8 +22,10 @@ export class MapSearchBar {
 
 		const field = this.el.createDiv({ cls: 'sprout-map-search-field' });
 		setIcon(field.createSpan({ cls: 'sprout-map-search-icon' }), ICONS.search);
-		// No aria-label: Obsidian turns it into a floating tooltip over the field.
-		this.inputEl = field.createEl('input', {
+		// Use a native label so Obsidian does not show a tooltip over the search field.
+		const label = field.createEl('label', { cls: 'sm-search-label' });
+		label.createSpan({ cls: 'sm-reader-text', text: t('searchPlaceholder') });
+		this.inputEl = label.createEl('input', {
 			cls: 'sprout-map-search-input',
 			attr: { type: 'text', placeholder: t('searchPlaceholder'), spellcheck: 'false', enterkeyhint: 'search' },
 		});
@@ -39,7 +41,7 @@ export class MapSearchBar {
 			btn.addEventListener('pointerdown', (evt) => evt.preventDefault());
 			btn.addEventListener('click', (evt) => {
 				evt.stopPropagation();
-				onClick();
+				if (!this.composing) onClick();
 			});
 			return btn;
 		};
@@ -88,6 +90,7 @@ export class MapSearchBar {
 	}
 
 	close(): void {
+		this.composing = false;
 		this.el.addClass('is-hidden');
 	}
 

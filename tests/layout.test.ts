@@ -150,6 +150,54 @@ for (const layout of ['balanced', 'compact'] as const) {
 	});
 }
 
+test('radial separates wrapped, uneven and wide topics across the seam and between rings', () => {
+	for (const count of [6, 10]) {
+		const { root } = parseDoc(Array.from({ length: count }, (_, i) => ['- group ' + i,
+			...Array.from({ length: count === 6 ? 5 : i + 4 }, (_, j) => '\t- task ' + j),
+		].join('\n')).join('\n'));
+		const boxes = new Map<string, BoxSize>([[root.id, { width: 140, height: 52 }]]);
+		for (const [i, branch] of root.children.entries()) {
+			boxes.set(branch.id, { width: i % 2 ? 235 : 100, height: 45 });
+			branch.children.forEach((n, j) => boxes.set(n.id, { width: 215, height: count === 10 && j % 3 === 0 ? 136 : 31 }));
+		}
+		for (const spacing of ['compact', 'normal', 'loose'] as const) {
+			const map = computeCustomLayout(root, 'radial', boxes, new Set(), spacing);
+			assert.equal(map.positions.size, boxes.size);
+			assert.deepEqual(overlaps(map.positions, boxes), [], spacing);
+		}
+	}
+});
+
+test('an empty map gaining its first branch uses the same right side as a fresh render', () => {
+	const root = parseDoc('- Root\n\t- Branch').root;
+	const map = computeCustomLayout(root, 'balanced', new Map(), new Set(), 'normal', 0);
+	assert.equal(map.positions.get(root.children[0]!.id)?.side, 1);
+});
+
+test('a single radial branch fans outward instead of sending curves back through the root', () => {
+	const root = parseDoc('- Root\n\t- Main\n\t\t- A\n\t\t- B\n\t\t- C').root;
+	const branch = root.children[0]!;
+	const sizes = new Map([[root.id, { width: 160, height: 48 }], [branch.id, { width: 86, height: 40 }]]);
+	branch.children.forEach((c, i) => sizes.set(c.id, { width: i ? 220 : 48, height: 30 }));
+	const map = computeCustomLayout(root, 'radial', sizes, new Set());
+	assert.equal(map.edges.length, 4);
+	for (const edge of map.edges.filter(e => e.depth === 2)) {
+		// All four Bézier points below the root imply the entire curve is below it.
+		const values = edge.d.match(/-?[\d.]+/g)!.map(Number);
+		assert.equal(values.length, 8);
+		assert.ok(values.every((v, i) => i % 2 === 0 || v > 24), edge.d);
+	}
+});
+
+test('balanced keeps a close previous split but rebalances a heavy branch', () => {
+	const { root } = parseDoc('- A\n- B\n- C\n- D\n- E');
+	const boxes = new Map(root.children.map(n => [n.id, { width: 90, height: 40 }]));
+	const sides = () => Array.from(computeCustomLayout(root, 'balanced', boxes, new Set(), 'normal', 3).positions.values(), n => n.side);
+	assert.deepEqual(sides(), [0, 1, 1, 1, -1, -1]);
+	boxes.get(root.children[0]!.id)!.height = 500;
+	assert.deepEqual(sides(), [0, 1, -1, -1, -1, -1]);
+});
+
 test('label height follows wrapped lines and inline parts', () => {
 	assert.equal(peleTextHeight(15, [{ center: 0 }]), 23);
 	assert.equal(peleTextHeight(15, [{ center: -10 }, { center: 10 }]), 40);

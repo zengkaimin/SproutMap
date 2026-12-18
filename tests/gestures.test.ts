@@ -9,7 +9,7 @@ function controller() {
 		addClass() {}, removeClass() {}, setPointerCapture() {}, releasePointerCapture() {},
 		getBoundingClientRect: () => ({ width: 390, height: 500, left: 0, top: 0 }),
 	} as unknown as HTMLElement;
-	return new ViewportController(viewport, { setCssProps() {} } as unknown as HTMLElement, () => {});
+	return new ViewportController(viewport, { setCssProps() {}, toggleClass() {} } as unknown as HTMLElement, () => {});
 }
 
 function point(pointerId: number, clientX: number, clientY = 100): PointerEvent {
@@ -37,6 +37,70 @@ test('map touches stay local while text editing, scrolling tags and tapping butt
 			assert.equal(event.defaultPrevented, onMap && type === 'touchmove');
 		}
 	}
+});
+
+test('overview recovers from pan and zoom on either axis without reacting to touch jitter', () => {
+	const v = controller();
+	v.fit(520, 400);
+	const original = [v.tx, v.ty, v.scale];
+	assert.ok(v.isFitted(520, 400));
+	v.panBy(2, -1, false);
+	assert.ok(v.isFitted(520, 400));
+	v.panBy(1200, 600, false);
+	assert.equal(v.isFitted(520, 400), false);
+	v.zoomAt(50, 130, 2);
+	v.fit(520, 400);
+	assert.deepEqual([v.tx, v.ty, v.scale], original);
+	v.zoomTo(0.4, false);
+	assert.equal(v.isFitted(520, 400), false);
+	v.fit(520, 400);
+	v.zoomTo(1.2, false);
+	assert.equal(v.isFitted(520, 400), false);
+});
+
+test('the overview control stays quiet near fit and expands only when the map leaves the screen', () => {
+	const v = controller();
+	v.fit(520, 400);
+	v.panBy(9, 0, false);
+	assert.equal(v.overviewState(520, 400, 'hidden'), 'hidden');
+	v.panBy(10, 0, false);
+	assert.equal(v.overviewState(520, 400, 'hidden'), 'icon');
+	v.panBy(-12, 0, false);
+	assert.equal(v.overviewState(520, 400, 'icon'), 'icon');
+	v.tx = 390;
+	assert.equal(v.overviewState(520, 400, 'icon'), 'lost');
+	v.tx = 375;
+	assert.equal(v.overviewState(520, 400, 'lost'), 'lost');
+	v.tx = 340;
+	assert.equal(v.overviewState(520, 400, 'lost'), 'icon');
+	v.ty = -400;
+	assert.equal(v.overviewState(520, 400, 'icon'), 'lost');
+	v.fit(520, 400);
+	assert.equal(v.overviewState(520, 400, 'lost'), 'hidden');
+	v.fit(100, 16000);
+	v.panBy(40, 0, false);
+	assert.equal(v.overviewState(100, 16000, 'lost'), 'icon');
+});
+
+test('explicit overview fits very tall and wide maps below the opening zoom floor', () => {
+	const v = controller();
+	for (const [w, h] of [[500, 8000], [16000, 500]] as const) {
+		v.fit(w, h, false, true);
+		assert.equal(v.scale, 0.2);
+		assert.equal(v.isFitted(w, h), false);
+		v.fit(w, h);
+		assert.ok(v.isFitted(w, h));
+		assert.ok(v.tx > 0 && v.ty > 0 && v.scale < 0.2);
+		assert.deepEqual(v.svgToViewport(w / 2, h / 2), { x: 195, y: 250 });
+		const scale = v.scale;
+		v.zoomBy(1.18, false);
+		assert.ok(v.scale > scale && v.scale < 0.2);
+		v.zoomBy(0.5, false);
+		assert.equal(v.scale, scale);
+	}
+	v.fit(300, 200);
+	v.zoomTo(0.01, false);
+	assert.equal(v.scale, 0.2);
 });
 
 test('another pointer cannot move or cancel a one-finger pan', () => {

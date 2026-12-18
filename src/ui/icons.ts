@@ -12,6 +12,8 @@ export const ICONS = {
 	markdown: 'sprout-map-i-markdown',
 	split: 'sprout-map-i-split',
 	focus: 'sprout-map-i-focus',
+	lock: 'sprout-map-i-lock',
+	unlock: 'sprout-map-i-unlock',
 	fit: 'sprout-map-i-fit',
 	actualSize: 'sprout-map-i-actual-size',
 	plus: 'sprout-map-i-plus',
@@ -61,7 +63,11 @@ export const LAYOUT_ICONS: Record<LayoutId, SproutIcon> = {
 const S = 'fill="none" stroke="currentColor" stroke-width="7.6" stroke-linecap="round" stroke-linejoin="round"';
 const D = 'class="sm-duo" fill="currentColor" fill-opacity="0.18" stroke="none"';
 
+const lockBody = `<rect ${D} x="17" y="43" width="66" height="44" rx="11"/><rect ${S} x="17" y="43" width="66" height="44" rx="11"/><path ${S} d="M50 61v9"/>`;
+
 const SVG_LIBRARY: Record<SproutIcon, string> = {
+	[ICONS.lock]: lockBody + `<path ${S} d="M30 43V31a20 20 0 0 1 40 0v12"/>`,
+	[ICONS.unlock]: lockBody + `<path ${S} d="M30 43V31a20 20 0 0 1 39-6"/>`,
 	// Brand & view switching
 	// Match brand/sprout-map.svg, scaled from 256 to Obsidian's 100-unit grid.
 	[ICONS.logo]: `<g transform="scale(0.390625)" fill="currentColor" stroke="none">

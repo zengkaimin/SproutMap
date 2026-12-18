@@ -1,4 +1,4 @@
-import { setIcon } from 'obsidian';
+import { Platform, setIcon } from 'obsidian';
 import { t } from '../i18n';
 import { normalizeNoteLines } from '../model/inline';
 import { ICONS } from '../ui/icons';
@@ -19,6 +19,7 @@ export interface NotePopoverOptions {
 	title: string;
 	notes: string[];
 	preserveSpacing?: boolean;
+	readOnly?: boolean;
 	anchor: NoteAnchor;
 	/** Space at the bottom of the host covered by other chrome (e.g. the status bar). */
 	bottomInset: number;
@@ -52,6 +53,10 @@ export class NotePopover {
 		return this.session?.nodeId ?? null;
 	}
 
+	isComposing(): boolean {
+		return this.session !== null && this.composing;
+	}
+
 	isOpen(): boolean {
 		return this.session !== null;
 	}
@@ -82,21 +87,43 @@ export class NotePopover {
 		});
 
 		const header = wrap.createDiv({ cls: 'sprout-map-note-header' });
+		if (Platform.isMobile && !options.readOnly) {
+			const cancel = header.createEl('button', { cls: 'sm-note-cancel', text: t('noteDiscard'), attr: { type: 'button' } });
+			cancel.addEventListener('pointerdown', evt => evt.preventDefault());
+			cancel.addEventListener('click', () => this.cancelAndClose());
+		}
 		header.createSpan({ cls: 'sprout-map-note-title', text: options.title || t('hintNote') });
 		const closeBtn = header.createEl('button', {
 			cls: 'sprout-map-note-close',
-			attr: { type: 'button', 'aria-label': t('noteCloseLabel') },
+			attr: { type: 'button', 'aria-label': t(options.readOnly ? 'searchClose' : 'noteCloseLabel') },
 		});
-		setIcon(closeBtn, ICONS.close);
+		setIcon(closeBtn, Platform.isMobile && !options.readOnly ? ICONS.check : ICONS.close);
 		closeBtn.addEventListener('click', (evt) => {
 			evt.stopPropagation();
 			this.saveAndClose();
 		});
 
+		if (options.readOnly) {
+			const body = wrap.createDiv({ cls: 'sm-note-reader', text: options.notes.join('\n'),
+				attr: { tabindex: '0', role: 'region', 'aria-label': options.title || t('hintNote') } });
+			this.wrapEl = wrap;
+			this.placeAbove = options.anchor.top > this.hostEl.clientHeight - options.anchor.bottom;
+			this.reposition(options.anchor);
+			wrap.addEventListener('keydown', evt => {
+				if (evt.key !== 'Escape') return;
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.cancelAndClose();
+			});
+			body.focus({ preventScroll: true });
+			return;
+		}
+
 		const textarea = wrap.createEl('textarea', {
 			cls: 'sprout-map-note-input',
 			attr: {
 				rows: '4',
+				'aria-label': options.title || t('hintNote'),
 				placeholder: t('notePlaceholder'),
 			},
 		});
@@ -183,6 +210,7 @@ export class NotePopover {
 	saveAndClose(): void {
 		const session = this.session;
 		if (!session || this.finished) return;
+		if (session.readOnly) return this.cancelAndClose();
 		const raw = this.textareaEl?.value ?? '';
 		const lines = raw === session.notes.join('\n') ? session.notes :
 			session.preserveSpacing && raw ? raw.split('\n') : normalizeNoteLines(raw);

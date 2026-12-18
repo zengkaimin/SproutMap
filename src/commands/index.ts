@@ -127,6 +127,17 @@ export function registerCommands(plugin: SproutMapPlugin): void {
 	});
 
 	plugin.addCommand({
+		id: 'toggle-read-only',
+		name: t('toggleReadOnly'),
+		checkCallback: (checking) => {
+			const view = plugin.app.workspace.getActiveViewOfType(SproutMapView);
+			if (!view?.file) return false;
+			if (!checking) view.toggleReadOnly();
+			return true;
+		},
+	});
+
+	plugin.addCommand({
 		id: 'toggle-focus-mode',
 		name: t('cmdToggleFocus'),
 		checkCallback: (checking) => {
@@ -153,7 +164,7 @@ export function registerCommands(plugin: SproutMapPlugin): void {
 		name: t('cmdCycleLayout'),
 		checkCallback: (checking) => {
 			const view = plugin.app.workspace.getActiveViewOfType(SproutMapView);
-			if (!view) return false;
+			if (!view || view.isReadOnly()) return false;
 			if (!checking) void view.cycleLayout();
 			return true;
 		},
@@ -164,7 +175,7 @@ export function registerCommands(plugin: SproutMapPlugin): void {
 		name: t('cmdEditNote'),
 		checkCallback: (checking) => {
 			const view = plugin.app.workspace.getActiveViewOfType(SproutMapView);
-			if (!view) return false;
+			if (!view || view.isReadOnly()) return false;
 			if (!checking) view.openNoteForSelected();
 			return true;
 		},

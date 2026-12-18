@@ -1,3 +1,4 @@
+import { clipLabel } from './text-fit';
 import { t } from '../i18n';
 import { displayText } from '../model/inline';
 import type { Preview } from '../model/previews';
@@ -31,17 +32,8 @@ export function previewPart(
 	const font = Math.max(11, size - 2);
 	const step = font + 5;
 	const height = 10 + step * (item.kind === 'table' ? 1 + Math.min(3, item.rows.length) : 3);
-	const clip = (value: string, limit: number, mono = false) => {
-		const chars = Array.from(value.slice(0, 128));
-		if (chars.length === value.length && measure(value, font, mono) <= limit) return value;
-		let lo = 0, hi = chars.length;
-		while (lo < hi) {
-			const mid = Math.ceil((lo + hi) / 2);
-			if (measure(chars.slice(0, mid).join('') + '…', font, mono) <= limit) lo = mid;
-			else hi = mid - 1;
-		}
-		return chars.slice(0, lo).join('') + '…';
-	};
+	const clip = (value: string, limit: number, mono = false) =>
+		clipLabel(value, limit, text => measure(text, font, mono));
 	return { width, height, draw: (group: SVGGElement) => {
 		const title = previewTitle(item);
 		group.setAttribute('class', 'sm-preview sm-preview-' + item.kind);

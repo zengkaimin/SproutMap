@@ -1,6 +1,7 @@
-import { MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
+import { MarkdownView, Notice, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
 import { registerCommands, toggleActiveLeafMindMap } from './commands';
 import { t } from './i18n';
+import { moveNotePreferences, setNoteAccess } from './map-access';
 import { hasOwnStyle, loadSettingsData, setNoteStyle, styleFor } from './map-style';
 import { MapStyle, SproutMapSettingTab, SproutMapSettings } from './settings';
 import { ICONS, registerSproutIcons } from './ui/icons';
@@ -94,19 +95,13 @@ export default class SproutMapPlugin extends Plugin {
 
 		this.registerEvent(
 			this.app.vault.on('rename', (file, oldPath) => {
-				const existing = this.settings.noteStyles[oldPath];
-				if (!existing) return;
-				delete this.settings.noteStyles[oldPath];
-				this.settings.noteStyles[file.path] = existing;
-				void this.saveSettings();
+				if (moveNotePreferences(this.settings, oldPath, file.path)) void this.saveSettings();
 			}),
 		);
 
 		this.registerEvent(
 			this.app.vault.on('delete', (file) => {
-				if (!(file.path in this.settings.noteStyles)) return;
-				delete this.settings.noteStyles[file.path];
-				void this.saveSettings();
+				if (moveNotePreferences(this.settings, file.path)) void this.saveSettings();
 			}),
 		);
 
@@ -118,6 +113,36 @@ export default class SproutMapPlugin extends Plugin {
 			.getLeavesOfType(SPROUT_VIEW_TYPE)
 			.map((leaf) => leaf.view)
 			.filter((view): view is SproutMapView => view instanceof SproutMapView && view.file?.path === path);
+	}
+
+	private canLockViews(views: SproutMapView[]): boolean {
+		if (views.every(view => view.canLock(views.length > 1))) return true;
+		new Notice(t('finishBeforeLock'));
+		return false;
+	}
+
+	canLockDefault(mobile: boolean): boolean {
+		if (mobile !== Platform.isMobile) return true;
+		const paths = new Set(this.app.workspace.getLeavesOfType(SPROUT_VIEW_TYPE)
+			.map(leaf => leaf.view instanceof SproutMapView ? leaf.view.file?.path : undefined));
+		for (const path of paths) {
+			if (!path || this.settings.noteAccess[path]?.[mobile ? 'mobile' : 'desktop'] !== undefined) continue;
+			if (!this.canLockViews(this.mapViewsOf(path))) return false;
+		}
+		return true;
+	}
+
+	async setReadOnly(path: string, locked: boolean | null): Promise<void> {
+		const views = this.mapViewsOf(path);
+		const next = locked ?? (Platform.isMobile ? this.settings.readOnlyMobile : this.settings.readOnlyDesktop);
+		if (next && !this.canLockViews(views)) return;
+		setNoteAccess(this.settings, path, Platform.isMobile, locked);
+		for (const view of views) view.refreshAccess();
+		try {
+			await this.saveSettings();
+		} catch {
+			new Notice(t('readOnlySaveError'));
+		}
 	}
 
 	getStyleForFile(path: string | undefined): MapStyle {
