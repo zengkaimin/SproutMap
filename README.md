@@ -2,6 +2,8 @@
 
 MindNode-style mind maps for Obsidian — rendered directly from standard Markdown multi-level lists using [Pele](https://pele.run), with live two-way sync and zero extra file formats.
 
+![Sprout Map syncs a Kyoto trip checklist with a mind map as you edit a destination, check off a task, add a topic and zoom back out.](https://github.com/zengkaimin/SproutMap/releases/download/1.2.0/sprout-map-demo.gif)
+
 ## Features
 
 - **Zero extra formats**: Works directly on regular `.md` files. Headings (`#` through `######`) and lists become topics, including lists separated by paragraphs or horizontal rules. If a list precedes the first heading, both appear under the file name. Frontmatter and intervening prose stay in the note.
@@ -87,6 +89,10 @@ Copy `main.js`, `manifest.json`, and `styles.css` into:
 ```
 
 Then reload Obsidian and enable **Sprout Map** in **Settings → Community plugins**.
+
+## Support
+
+Sprout Map is free and open source. If it helps your thinking, you can [buy me a coffee](https://buymeacoffee.com/zengkaimin). Thanks for keeping the next idea alive.
 
 ## License
 

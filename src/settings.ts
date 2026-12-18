@@ -17,6 +17,11 @@ export const ALL_BRANCH_STYLES: readonly BranchStyleId[] = ['minimal', 'tapered'
 export const ALL_BRANCH_SHAPES: readonly BranchShapeId[] = ['curved', 'elbow'];
 export const ALL_SPACINGS: readonly SpacingId[] = ['compact', 'normal', 'loose'];
 
+export const SUPPORT_LINKS = {
+	coffee: 'https://buymeacoffee.com/zengkaimin',
+	issues: 'https://github.com/zengkaimin/SproutMap/issues',
+} as const;
+
 export const FONT_SIZE_RANGE = { min: 12, max: 22, step: 1 } as const;
 export const MAX_WIDTH_RANGE = { min: 140, max: 420, step: 20 } as const;
 
@@ -205,5 +210,13 @@ export class SproutMapSettingTab extends PluginSettingTab {
 			.addToggle((toggle) =>
 				toggle.setValue(s.showShortcutHints).onChange((showShortcutHints) => this.change({ showShortcutHints })),
 			);
+
+		new Setting(containerEl).setName(t('setSupportHeading')).setHeading();
+		const openExternal = (url: string) => window.open(url, '_blank', 'noopener');
+		new Setting(containerEl).setName(t('setSupportName')).setDesc(t('setSupportDesc'))
+			.addButton(button => button.setButtonText(t('setSupportCoffee'))
+				.onClick(() => openExternal(SUPPORT_LINKS.coffee)))
+			.addButton(button => button.setButtonText(t('setSupportIssues'))
+				.onClick(() => openExternal(SUPPORT_LINKS.issues)));
 	}
 }

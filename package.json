@@ -1,6 +1,6 @@
 {
 	"name": "sprout-map",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"description": "Turn Markdown lists into visual mind maps with six layouts, focus mode, visual tags, notes, and live two-way sync.",
 	"main": "main.js",
 	"type": "module",

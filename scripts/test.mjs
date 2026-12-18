@@ -61,7 +61,25 @@ const obsidianStubPlugin = {
 					constructor(app, plugin) { this.app = app; this.plugin = plugin; }
 				}
 				export class Setting {
-					constructor() {}
+					constructor(containerEl) {
+						this.name = ''; this.desc = ''; this.buttons = [];
+						(globalThis.__sproutSettings ??= []).push(this);
+					}
+					setName(name) { this.name = name; return this; }
+					setDesc(desc) { this.desc = desc; return this; }
+					setHeading() { this.heading = true; return this; }
+					addButton(configure) {
+						const button = {
+							text: '', click: null,
+							setButtonText(text) { this.text = text; return this; },
+							setIcon() { return this; }, setTooltip() { return this; },
+							onClick(fn) { this.click = fn; return this; },
+						};
+						configure(button); this.buttons.push(button); return this;
+					}
+					addDropdown(configure) { configure({ addOption() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
+					addSlider(configure) { configure({ setLimits() { return this; }, setValue() { return this; }, setDynamicTooltip() { return this; }, onChange() { return this; } }); return this; }
+					addToggle(configure) { configure({ setValue() { return this; }, onChange() { return this; } }); return this; }
 				}
 				export class Modal {
 					constructor(app) {
