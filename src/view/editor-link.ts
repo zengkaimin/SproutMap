@@ -9,8 +9,9 @@ export interface EditorLinkHost {
 	onEditorReloaded(path: string): void;
 }
 
-const setLinkedLine = StateEffect.define<number | null>();
+const setLinkedLine = StateEffect.define<{ line: number | null; related: number[] }>();
 const linkedLineDeco = Decoration.line({ class: 'sprout-map-linked-line' });
+const relatedLineDeco = Decoration.line({ class: 'sprout-map-related-line' });
 
 interface LinkedLine {
 	deco: DecorationSet;
@@ -26,10 +27,13 @@ const linkedLineField = StateField.define<LinkedLine>({
 		let deco = sameNote ? value.deco.map(tr.changes) : Decoration.none;
 		for (const effect of tr.effects) {
 			if (!effect.is(setLinkedLine)) continue;
-			const line = effect.value;
+			const { line, related } = effect.value;
 			deco = line === null || line >= tr.state.doc.lines
 				? Decoration.none
-				: Decoration.set([linkedLineDeco.range(tr.state.doc.line(line + 1).from)]);
+				: Decoration.set([
+					linkedLineDeco.range(tr.state.doc.line(line + 1).from),
+					...related.map(n => relatedLineDeco.range(tr.state.doc.line(n + 1).from)),
+				], true);
 		}
 		return deco === value.deco && file === value.file ? value : { deco, file };
 	},
@@ -61,7 +65,8 @@ const linkedInset = ViewPlugin.fromClass(class {
 			key: this,
 			read: (view) => {
 				let from = -1;
-				view.state.field(linkedLineField).deco.between(0, view.state.doc.length, (start) => {
+				view.state.field(linkedLineField).deco.between(0, view.state.doc.length, (start, _end, decoration) => {
+					if (decoration !== linkedLineDeco) return;
 					from = start;
 					return false;
 				});
@@ -169,12 +174,15 @@ export function hasLinkedEditor(path: string): boolean {
  * Highlights the topic's line in every editor showing `path`, scrolling it into view when asked.
  * An editor whose line no longer reads `lineText` (unsaved edits on either side) shows nothing.
  */
-export function showLinkedLine(path: string, line: number | null, lineText: string | null, scroll: boolean): void {
+export function showLinkedLine(path: string, line: number | null, lineText: string | null, scroll: boolean,
+	neighbours: ReadonlyArray<{ line: number; text: string }> = []): void {
 	for (const view of liveEditors) {
 		if (editorPath(view) !== path) continue;
 		const doc = view.state.doc;
 		const target = line !== null && line < doc.lines && doc.line(line + 1).text === lineText ? line : null;
-		const effects: StateEffect<unknown>[] = [setLinkedLine.of(target)];
+		const related = target === null ? [] : neighbours.filter(n =>
+			n.line !== target && n.line < doc.lines && doc.line(n.line + 1).text === n.text).map(n => n.line);
+		const effects: StateEffect<unknown>[] = [setLinkedLine.of({ line: target, related })];
 		// The user is typing here; leave their scroll position alone.
 		if (target !== null && scroll && !isEditing(view)) {
 			effects.push(EditorView.scrollIntoView(doc.line(target + 1).from, { y: 'nearest', yMargin: 64 }));

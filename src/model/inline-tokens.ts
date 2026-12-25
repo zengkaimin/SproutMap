@@ -19,6 +19,8 @@ export interface InlineToken {
 	link?: NodeLink;
 	image?: NodeImage;
 	noteTarget?: string;
+	/** Source span of a link, including its Markdown delimiters. */
+	range?: { start: number; end: number; destination?: { start: number; end: number } };
 }
 
 function linked(target: string, label: string, embed: boolean, wiki: boolean): InlineToken {
@@ -60,7 +62,7 @@ function destination(md: string, start: number) {
 	const close = /^(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/.exec(md.slice(end));
 	if (!close || end === start) return null;
 	const target = md.slice(start, end).replace(/^<(.+)>$/, '$1').replace(/\\([()\\])/g, '$1');
-	return { target, end: end + close[0].length };
+	return { target, end: end + close[0].length, to: end - Number(angle), from: start + Number(angle) };
 }
 
 function bareUrl(raw: string): string {
@@ -85,6 +87,7 @@ export function inlineTokens(md: string, refs?: ReadonlyMap<string, string>): In
 		const pos = m.index;
 		let end = TOKEN.lastIndex;
 		let token: InlineToken | undefined;
+		let destRange: { start: number; end: number } | undefined;
 		if (raw === '%%' || raw === '<!--') {
 			const close = raw === '%%' ? '%%' : '-->';
 			const i = md.indexOf(close, end);
@@ -106,9 +109,11 @@ export function inlineTokens(md: string, refs?: ReadonlyMap<string, string>): In
 			end = i + raw.length;
 		} else if (m[1]) {
 			token = linked(m[1], m[2] ?? '', raw.startsWith('!'), true);
+			destRange = { start: 2, end: 2 + m[1].length };
 		} else if (m[3] !== undefined) {
 			const dest = destination(md, end);
 			if (!dest) continue;
+			destRange = { start: dest.from - pos, end: dest.to - pos };
 			token = linked(dest.target, m[3].replace(/\\([[\]])/g, '$1'), raw.startsWith('!'), false);
 			end = dest.end;
 		} else if (m[4]) {
@@ -134,6 +139,7 @@ export function inlineTokens(md: string, refs?: ReadonlyMap<string, string>): In
 			token = { kind: 'delimiter', text: raw };
 		}
 		if (start < pos) result.push({ kind: 'text', text: md.slice(start, pos) });
+		if (token?.link) token.range = { start: pos, end, destination: destRange };
 		if (token) result.push(token);
 		TOKEN.lastIndex = start = end;
 	}

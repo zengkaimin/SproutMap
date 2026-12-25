@@ -1,5 +1,5 @@
 import { contentLines } from './blocks';
-import { foldSeparators, headingLevel } from './sections';
+import { foldSeparators, headingLevel, headingSuffix } from './sections';
 import { MapDoc, MapNode } from './types';
 
 const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
@@ -179,7 +179,7 @@ export function parseDoc(text: string): MapDoc {
 		preserve(i, false);
 		cursor = i + 1;
 		const raw = match[4] ?? '';
-		const suffix = /(?:[ \t]+#+)?[ \t]*$/.exec(raw)?.[0] ?? '';
+		const suffix = headingSuffix(raw);
 		const title = raw.slice(0, raw.length - suffix.length);
 		const task = TASK_RE.exec(title);
 		const node = createNode({

@@ -8,6 +8,7 @@ export type NodeStyleId = 'organic' | 'pill' | 'card';
 export type BranchStyleId = 'minimal' | 'tapered';
 export type BranchShapeId = 'curved' | 'elbow';
 export type SpacingId = 'compact' | 'normal' | 'loose';
+export type CrossLinkMode = 'hidden' | 'smart' | 'all';
 export type LayoutId = 'balanced' | 'right' | 'left' | 'vertical' | 'compact' | 'radial';
 
 export const ALL_LAYOUTS: readonly LayoutId[] = ['balanced', 'right', 'left', 'vertical', 'compact', 'radial'];
@@ -16,6 +17,10 @@ export const ALL_NODE_STYLES: readonly NodeStyleId[] = ['organic', 'pill', 'card
 export const ALL_BRANCH_STYLES: readonly BranchStyleId[] = ['minimal', 'tapered'];
 export const ALL_BRANCH_SHAPES: readonly BranchShapeId[] = ['curved', 'elbow'];
 export const ALL_SPACINGS: readonly SpacingId[] = ['compact', 'normal', 'loose'];
+export const CROSS_LINK_MODES: readonly CrossLinkMode[] = ['hidden', 'smart', 'all'];
+export const CROSS_LINK_LABELS: Record<CrossLinkMode, I18nKey> = {
+	hidden: 'crossLinkHidden', smart: 'crossLinkSmart', all: 'crossLinkAll',
+};
 
 export const SUPPORT_LINKS = {
 	coffee: 'https://buymeacoffee.com/zengkaimin',
@@ -75,6 +80,7 @@ export const BRANCH_STYLE_LABEL_KEYS: Record<BranchStyleId, I18nKey> = {
 
 /** How one map looks. A note can override any of these; the rest follow the defaults. */
 export interface MapStyle {
+	crossLinks: CrossLinkMode;
 	layout: LayoutId;
 	palette: PaletteId;
 	nodeStyle: NodeStyleId;
@@ -86,6 +92,7 @@ export interface MapStyle {
 }
 
 export interface SproutMapSettings {
+	crossLinks: CrossLinkMode;
 	readOnlyMobile: boolean;
 	readOnlyDesktop: boolean;
 	noteAccess: Record<string, NoteAccess>;
@@ -103,6 +110,7 @@ export interface SproutMapSettings {
 }
 
 export const DEFAULT_SETTINGS: SproutMapSettings = {
+	crossLinks: 'smart',
 	defaultLayout: 'balanced',
 	palette: 'sprout',
 	nodeStyle: 'organic',
@@ -160,6 +168,8 @@ export class SproutMapSettingTab extends PluginSettingTab {
 			(defaultLayout) => this.change({ defaultLayout }));
 		this.choice('setSpacingName', 'setSpacingDesc', ALL_SPACINGS, SPACING_LABEL_KEYS, s.spacing,
 			(spacing) => this.change({ spacing }));
+		this.choice('crossLinks', 'crossLinkDesc', CROSS_LINK_MODES, CROSS_LINK_LABELS, s.crossLinks,
+			(crossLinks) => this.change({ crossLinks }));
 		this.choice('setBranchShapeName', 'setBranchShapeDesc', ALL_BRANCH_SHAPES, BRANCH_SHAPE_LABEL_KEYS, s.branchShape,
 			(branchShape) => this.change({ branchShape }));
 		this.choice('setBranchStyleName', 'setBranchStyleDesc', ALL_BRANCH_STYLES, BRANCH_STYLE_LABEL_KEYS, s.branchStyle,

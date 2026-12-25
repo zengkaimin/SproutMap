@@ -9,6 +9,7 @@ import { topicInline, topicImage, type NodeImage } from '../model/inline';
 import { indexSubtrees, pathTo, taskState, type SubtreeStats } from '../model/tree';
 import { reuseTopics, type CachedTopic, type MeasuredBox } from './node-cache';
 import { MapDoc, MapNode } from '../model/types';
+import type { CrossLinks } from '../model/cross-links';
 import type { BranchShapeId, BranchStyleId, LayoutId, NodeStyleId, SpacingId } from '../settings';
 import { type BoxSize, type LabelPart, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
 import { buildProgressIconSvg, buildTaperedBranchPath, taperWidthsForDepth } from './taper';
@@ -52,6 +53,8 @@ function resolveIcon(name: string): string | null {
 
 export interface RenderParams {
 	doc: MapDoc;
+	/** Counts include topics inside collapsed branches. */
+	related?: CrossLinks;
 	fileTitle: string;
 	selectedId: string | null;
 	collapsedIds: ReadonlySet<string>;
@@ -422,8 +425,10 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 			(previews[0]?.kind === 'code' && /^(`{3,}|~{3,})/.test(node.text)) ||
 			(previews[0]?.kind === 'note' && /^!\[\[[^\]]+\]\]$/.test(node.text))
 		);
-		const label = entry.isVirtualRoot ? fileTitle || t('untitledNote') : direct ? '' :
-			labels.label(node, entry.image, entry.image ? params.imageSource?.(entry.image) : undefined);
+		const count = params.related?.neighbours.get(node.id)?.size ?? 0;
+		if (count && entry.hasNote && params.related?.onlyReferences(node)) entry.hasNote = false;
+		const label = entry.isVirtualRoot ? fileTitle || t('untitledNote') : direct ? (count ? labels.crossLinkBadge(count) : '') :
+			labels.label(node, entry.image, entry.image ? params.imageSource?.(entry.image) : undefined, count);
 		pNode.descr = previews.length ? labels.withPreviews(label, previews, params.queueExcerpt) : label;
 		pNode.class = nodeClasses(entry, collapsedIds, focusedIds);
 		const icon = iconFor(entry);
@@ -431,7 +436,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		// Preview callbacks, MathJax and vault URLs belong to this render only.
 		if (!previews.length && !entry.image && !entry.hasNote && !node.text.includes('$') &&
 			!(doc.references?.size && node.text.includes('['))) {
-			keys.set(node.id, JSON.stringify([entry.isVirtualRoot ? fileTitle : node.text, node.task, pNode.class, icon]));
+			keys.set(node.id, JSON.stringify([entry.isVirtualRoot ? fileTitle : node.text, node.task, pNode.class, icon, count]));
 		}
 	});
 

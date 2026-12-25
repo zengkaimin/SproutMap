@@ -45,6 +45,16 @@ MindNode-style mind maps for Obsidian — rendered directly from standard Markdo
   - Native `[[wikilink]]` hover previews and `⌘/Ctrl + Click` navigation. When a topic has several links, click the individual label with the modifier held. Markdown links support balanced parentheses and explicit `[label][id]` references defined in the same note.
   - Trackpad pan & pinch-to-zoom, zoom controls, fit to view (`⌘/Ctrl + 0`)
 
+## Cross-links between topics
+
+Right-click or long-press a topic and choose **Link to topic…**. Select another topic on the map, or use the search button to find it by name or branch path. Press **Esc** to cancel. The two topics keep their positions in the outline.
+
+The blue count shows how many other topics are connected, including topics inside folded branches. Select the count or a dashed line to see **Links to** and **Linked from**. Select a row to reveal that topic. **Back to** restores your previous position and closes branches the jump opened. In a side-by-side Markdown editor, the selected topic and related topic lines are highlighted together.
+
+Under **Map style → Layout → Cross-links**, choose **Smart** to show lines for the selected or hovered topic, **Show all** to see every pair of visible topics, or **Hide** to clear the overlay. The compact outline draws links along the right edge. The other five layouts use curves. **Include cross-links in images** controls whether PNG and SVG exports show the visible connections. Images omit the count buttons.
+
+Links live in the Markdown itself. For example, `[[#Research]]` points to a heading and `[[#^tools|Tools]]` points to a list item ending in `^tools`. Sprout Map adds a reference to the source topic’s notes and supplies a block ID when needed. It uses explicit links within this note and skips ambiguous targets. In the link list, **Remove link** removes references in that direction, keeps surrounding text and leaves block IDs in place for other notes. You can undo or redo the change. Read-only maps support browsing and jumping.
+
 ## Read-only mode
 
 Maps open read-only on phones and tablets and editable on desktop. Select the lock in the toolbar to switch modes. Change either default under **Settings → Sprout Map → Canvas**. Your choice for a specific map is stored in the plugin's `data.json` separately for mobile and desktop. Choose **More → Use default mode for this map** to follow the platform setting again.

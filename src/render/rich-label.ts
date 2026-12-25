@@ -1,7 +1,7 @@
 import type { LabelWidths } from './label-widths';
 import { clipLabel, wrapLabel } from './text-fit';
 import type { MathResolver } from 'pele/core';
-import { t } from '../i18n';
+import { t, tCount } from '../i18n';
 import { previewPart, type QueueExcerpt } from './block-preview';
 import type { Preview } from '../model/previews';
 import { quoteSummary, topicInline, tagColorIndex } from '../model/inline';
@@ -16,7 +16,7 @@ interface Part {
 
 const NS = 'http://www.w3.org/2000/svg';
 
-function append(group: SVGGElement, name: 'rect' | 'text' | 'image', attrs: Record<string, string | number>) {
+function append(group: SVGGElement, name: 'rect' | 'text' | 'image' | 'path', attrs: Record<string, string | number>) {
 	const element = group.ownerDocument.createElementNS(NS, name);
 	for (const [attr, value] of Object.entries(attrs)) element.setAttribute(attr, String(value));
 	group.appendChild(element);
@@ -76,8 +76,29 @@ export class RichLabels {
 		return parts.join('\n');
 	}
 
-	label(node: MapNode, image: NodeImage | null, src?: string): string {
+	/** Reserve a real inline part so links never cover a title, note, fold or add control. */
+	crossLinkBadge(count: number): string {
+		const value = count > 99 ? '99+' : String(count);
+		const width = 26 + value.length * 7, height = Math.max(19, this.size + 4);
+		return this.token({ width, height, draw: g => {
+			g.setAttribute('class', 'sm-cross-badge');
+			g.setAttribute('data-action', 'cross-links');
+			g.setAttribute('role', 'button');
+			g.setAttribute('tabindex', '0');
+			g.setAttribute('aria-label', tCount(count, 'crossLinkCount', 'crossLinkCounts'));
+			append(g, 'rect', { x: 4, width: width - 4, height, rx: height / 2, fill: 'currentColor' });
+			append(g, 'path', {
+				d: 'M5 9l4-4M4.6 5.5l2.2-2.2a3 3 0 0 1 4.3 4.3L9.5 9.2M9.4 8.5l-2.2 2.2a3 3 0 0 1-4.3-4.3l1.6-1.6',
+				transform: 'translate(7 ' + (height / 2 - 7) + ')', fill: 'none', stroke: 'currentColor',
+				'stroke-width': 1.45, 'stroke-linecap': 'round',
+			});
+			append(g, 'text', { x: 22, y: height / 2 + 3.8, 'font-size': 11, 'font-weight': 600, fill: 'currentColor' }).textContent = value;
+		} });
+	}
+
+	label(node: MapNode, image: NodeImage | null, src?: string, count = 0): string {
 		let label = topicInline(node, this.refs).label((kind, text, format) => this.span(kind, text, format)) || t('topicPlaceholder');
+		if (count) label += this.crossLinkBadge(count);
 		if (image && src) {
 			const width = Math.min(156, this.maxWidth - 20);
 			const height = Math.round(width * 0.62);

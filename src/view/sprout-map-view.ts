@@ -1,5 +1,8 @@
 import { ButtonComponent, Keymap, MarkdownView, Menu, Notice, Platform, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon } from 'obsidian';
 import { t, tCount } from '../i18n';
+import { blockId, CrossLinks, editableTitle } from '../model/cross-links';
+import { addCrossLink, branchForClipboard, preserveBlockId, refreshHeadingLinks, remapPastedBlocks, removeCrossLink } from '../model/cross-link-edits';
+import { headingSuffix } from '../model/sections';
 import { displayText, topicInline, topicImage, type NodeImage, linkAt } from '../model/inline';
 import { buildLineIndex, topicAtLine, type LineIndex } from '../model/line-index';
 import { linkDefinitions, parseDoc, parseOutline } from '../model/parse';
@@ -9,6 +12,7 @@ import { serializeDoc, writeList } from '../model/serialize';
 import { cloneTree, collectMapTags, indexSubtrees, taskState, findNode, pathTo, parentOf, countDescendants, walk } from '../model/tree';
 import { MapDoc, MapNode, RootMode } from '../model/types';
 import { buildStandaloneSvg, copyPngBlobToClipboard, mapToPng, PngSizeError } from '../render/export';
+import { CrossLinkLayer } from '../render/cross-link-layer';
 import { needsMapRender } from '../map-style';
 import { readOnlyFor } from '../map-access';
 import { deliverExport } from './export-delivery';
@@ -48,6 +52,8 @@ import { MapSearchBar } from './map-search';
 import { MobileActions, type MobileAction } from './mobile-actions';
 import { StylePanel } from './style-panel';
 import { BranchDrag, chooseDestination, moveTargets } from './branch-move';
+import { CrossLinkPanel } from './cross-link-panel';
+import { CrossLinkNavigation } from './cross-link-navigation';
 import { ViewportController, type OverviewState } from './viewport';
 
 export const SPROUT_VIEW_TYPE = 'sprout-map-view';
@@ -94,6 +100,11 @@ export class SproutMapView extends TextFileView {
 	private focusOrigin?: { x: number; y: number; scale: number };
 	private destination?: ReturnType<typeof chooseDestination>;
 	private exporting = false;
+	private exportLinks?: boolean;
+	private graph?: CrossLinks;
+	private linkLayer?: CrossLinkLayer;
+	private linkPanel?: CrossLinkPanel;
+	private linkNav?: CrossLinkNavigation;
 	private activeTag: string | null = null;
 	private undoStack: Snapshot[] = [];
 	private redoStack: Snapshot[] = [];
@@ -155,7 +166,7 @@ export class SproutMapView extends TextFileView {
 	private searchUnfolded = new Set<string>();
 	private lineIndex: LineIndex | null = null;
 	/** What the linked Markdown editors were last told, so only real selection changes scroll them. */
-	private linkedSent: { id: string | null; line: number | null } | null = null;
+	private linkedSent: { id: string | null; line: number | null; related: string } | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: SproutMapPlugin) {
 		super(leaf);
@@ -240,6 +251,8 @@ export class SproutMapView extends TextFileView {
 			onClose: () => this.closeSearch(),
 		});
 		this.buildFocusBanner();
+		this.linkPanel = new CrossLinkPanel(this.contentEl);
+		this.linkNav = new CrossLinkNavigation(this.viewportEl, this.viewportEl, () => this.returnFromLink());
 		this.buildToolbar();
 		this.buildMobileActionBar();
 		this.buildHintBar();
@@ -248,6 +261,7 @@ export class SproutMapView extends TextFileView {
 
 		this.resizeObserver = new ResizeObserver((entries) => {
 			this.updateStatusBarClearance();
+			this.positionLinks();
 			const pane = entries.find(item => item.target === this.contentEl)?.contentRect;
 			if (pane && Platform.isMobile) {
 				this.contentEl.toggleClass('sm-short', pane.width >= 640 && pane.height <= 440);
@@ -379,6 +393,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onClose(): Promise<void> {
+		this.linkPanel?.close();
+		this.linkNav?.reset();
 		this.mobile?.clearUndo();
 		this.destination?.close();
 		this.blockModal?.close();
@@ -406,6 +422,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onUnloadFile(file: TFile): Promise<void> {
+		this.linkPanel?.close();
+		this.linkNav?.reset();
 		this.widths.clear();
 		this.excerpts?.reset();
 		this.blockModal?.close();
@@ -427,6 +445,8 @@ export class SproutMapView extends TextFileView {
 		if (!clear && data === this.lastSavedText) {
 			return;
 		}
+		this.linkPanel?.close();
+		this.linkNav?.reset();
 		this.endDrag(true);
 		this.destination?.close();
 		this.destination = undefined;
@@ -441,6 +461,8 @@ export class SproutMapView extends TextFileView {
 		const previous = this.doc;
 		const oldSelection = this.selectedId;
 		this.doc = parseDoc(data);
+		this.graph = undefined;
+		if (clear) this.exportLinks = undefined;
 		this.lineIndex = null;
 
 		// Snapshots contain whole trees. An external edit cannot be undone with a tree from
@@ -476,6 +498,8 @@ export class SproutMapView extends TextFileView {
 	}
 
 	clear(): void {
+		this.linkPanel?.close();
+		this.linkNav?.reset();
 		this.endDrag(true);
 		this.destination?.close();
 		this.destination = undefined;
@@ -489,6 +513,8 @@ export class SproutMapView extends TextFileView {
 		this.searchUnfolded.clear();
 		this.closeSearch(false);
 		this.doc = parseDoc('');
+		this.graph = undefined;
+		this.linkLayer = undefined;
 		this.lineIndex = null;
 		this.lastSavedText = '';
 		this.selectedId = null;
@@ -534,6 +560,8 @@ export class SproutMapView extends TextFileView {
 		if (!this.lockBtn) return;
 		const next = readOnlyFor(this.plugin.settings, this.file?.path, Platform.isMobile);
 		if (next !== this.locked) {
+			this.linkPanel?.close();
+			this.linkNav?.cancel();
 			this.cancelPress?.();
 			this.endDrag(true);
 			this.destination?.close();
@@ -613,8 +641,9 @@ export class SproutMapView extends TextFileView {
 		await newLeaf.setViewState({ type: 'markdown', state: { file: file.path, mode: 'source' } });
 		const index = this.getLineIndex();
 		const line = this.selectedId ? (index.byId.get(this.selectedId) ?? null) : null;
-		showLinkedLine(file.path, line, line === null ? null : (index.lines[line] ?? null), true);
-		this.linkedSent = { id: this.selectedId, line };
+		const peers = this.relatedLines(index);
+		showLinkedLine(file.path, line, line === null ? null : (index.lines[line] ?? null), true, peers);
+		this.linkedSent = { id: this.selectedId, line, related: JSON.stringify(peers) };
 		// Phones open a tab instead of a split; going back to the map would hide it.
 		if (Platform.isPhone || newLeaf.parent === this.leaf.parent) {
 			this.app.workspace.setActiveLeaf(newLeaf, { focus: true });
@@ -660,6 +689,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	expandAll(): void {
+		this.linkNav?.keepFold();
 		if (this.collapsedIds.size === 0) return;
 		this.collapsedIds.clear();
 		this.redrawAt(null);
@@ -667,6 +697,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	collapseAllBranches(): void {
+		this.linkNav?.keepFold();
 		this.collapsedIds.clear();
 		for (const child of this.doc.root.children) {
 			if (child.children.length > 0) this.collapsedIds.add(child.id);
@@ -682,7 +713,7 @@ export class SproutMapView extends TextFileView {
 			const target = findNode(this.doc.root, nodeId);
 			if (!target) return;
 			const lines: string[] = [];
-			writeList([target], this.doc.indent, lines);
+			writeList([branchForClipboard(this.connections(), target)], this.doc.indent, lines);
 			text = lines.join(this.doc.eol);
 		} else {
 			text = serializeDoc(this.doc).text;
@@ -748,9 +779,10 @@ export class SproutMapView extends TextFileView {
 		try {
 			const svg = this.rendered.svg;
 			const style = this.style().nodeStyle;
+			const links = this.includeLinks() ? this.linkLayer : undefined;
 			const blob = format === 'svg'
-				? new Blob([buildStandaloneSvg(svg, this.contentEl, style).svg], { type: 'image/svg+xml' })
-				: await mapToPng(svg, this.contentEl, style, Platform.isMobile);
+				? new Blob([buildStandaloneSvg(svg, this.contentEl, style, undefined, links).svg], { type: 'image/svg+xml' })
+				: await mapToPng(svg, this.contentEl, style, Platform.isMobile, links);
 			if (file !== this.file || !this.stageEl.isConnected) return;
 			if (format === 'copy') {
 				await copyPngBlobToClipboard(blob);
@@ -788,6 +820,124 @@ export class SproutMapView extends TextFileView {
 	private topicName(node: MapNode): string {
 		if (node === this.doc.root && this.doc.mode === 'file') return this.file?.basename ?? t('untitledNote');
 		return displayText(node.text, this.doc.references) || t('topicPlaceholder');
+	}
+
+	private connections(): CrossLinks {
+		return this.graph ??= new CrossLinks(this.doc, path => this.linksHere(path));
+	}
+
+	private linksHere(path: string): boolean {
+		return !!this.file && this.app.metadataCache.getFirstLinkpathDest(path, this.file.path)?.path === this.file.path;
+	}
+
+	private positionLinks(): void {
+		const id = this.linkPanel?.source;
+		if (!id) return;
+		const node = this.rendered?.nodes.get(id);
+		if (node) this.linkPanel?.position(node.el.getBoundingClientRect(), this.statusOverlap, this.getCurrentLayout() === 'compact');
+		else this.linkPanel?.close();
+	}
+
+	private openLinks(id: string, target?: string): void {
+		if (!this.rendered?.nodes.has(id)) return;
+		this.selectNode(id, false);
+		this.linkNav?.cancel();
+		this.stylePanel.close(false);
+		const graph = this.connections();
+		this.linkPanel?.open({
+			id, target, graph, title: n => this.topicName(n),
+			preview: target => this.linkLayer?.show(id, target),
+			jump: target => this.followLink(id, target),
+			add: this.locked ? undefined : () => this.startLink(id),
+			remove: this.locked ? undefined : link => {
+				if (this.locked || this.graph !== graph) return;
+				const before = this.snapshot();
+				if (!removeCrossLink(graph, link.from, link.to)) {
+					new Notice(t('crossLinkRename'));
+					return;
+				}
+				this.pushUndo(before);
+				this.commitChange();
+				new Notice(t('crossLinkRemoved'));
+			},
+			onClose: () => {
+				this.linkLayer?.show(this.selectedId);
+				this.viewportEl.focus({ preventScroll: true });
+			},
+		});
+		this.positionLinks();
+	}
+
+	private startLink(from: string): void {
+		if (this.locked || !this.rendered?.nodes.has(from)) return;
+		const graph = this.connections();
+		if (!graph.nodes.has(from)) return;
+		const targets = new Map(graph.nodes);
+		targets.delete(from);
+		for (const id of graph.neighbours.get(from)?.keys() ?? []) targets.delete(id);
+		if (!targets.size) {
+			new Notice(t('crossLinkUnavailable'));
+			return;
+		}
+		this.selectNode(from, false);
+		this.linkNav?.start(from, () => {
+			this.destination = chooseDestination(this.app, this.doc, this.getDisplayText(), targets, id => {
+				if (this.graph === graph && this.stageEl.isConnected) this.finishLink(id);
+			}, () => { this.destination = undefined; }, t('crossLinkFind'));
+		});
+	}
+
+	private finishLink(to: string): void {
+		const from = this.linkNav?.source;
+		if (this.locked || !from) return;
+		const before = this.snapshot();
+		const issue = addCrossLink(this.doc, this.connections(), from, to);
+		if (issue) {
+			new Notice(t(issue));
+			return;
+		}
+		this.linkNav?.cancel();
+		this.pushUndo(before);
+		this.selectedId = from;
+		this.commitChange();
+		this.revealNode(from);
+		new Notice(t('crossLinkAdded'));
+	}
+
+	private followLink(from: string, to: string): void {
+		const node = this.rendered?.nodes.get(from);
+		const source = this.connections().nodes.get(from);
+		const path = pathTo(this.doc.root, to);
+		if (!node || !source || !path || !this.linkNav) return;
+		const opened = new Set<string>();
+		for (const n of path.slice(0, -1)) {
+			if (this.collapsedIds.delete(n.id)) opened.add(n.id);
+		}
+		this.linkNav.remember(node, this.topicName(source), this.viewport, opened);
+		if (this.activeTag) this.toggleTagHighlight(null);
+		if (opened.size) this.renderMap(true);
+		this.selectNode(to, false);
+		this.locate(to);
+	}
+
+	private returnFromLink(): void {
+		if (this.editor?.isComposing() || this.notePopover?.isComposing()) return;
+		this.editor?.commitAndClose();
+		this.notePopover?.saveAndClose();
+		this.openingFit = null;
+		const origin = this.linkNav?.pop();
+		if (!origin) return;
+		const path = pathTo(this.doc.root, origin.id);
+		if (!path) return;
+		for (const id of origin.opened) this.collapsedIds.add(id);
+		for (const n of path.slice(0, -1)) this.collapsedIds.delete(n.id);
+		this.selectedId = origin.id;
+		this.renderMap(true);
+		const node = this.rendered?.nodes.get(origin.id);
+		if (!node) return;
+		this.viewport.scale = origin.scale;
+		this.viewport.centerOn(node.svgX + origin.dx, node.svgY + origin.dy);
+		this.viewportEl.focus({ preventScroll: true });
 	}
 
 	private locate(id: string): void {
@@ -1259,7 +1409,7 @@ export class SproutMapView extends TextFileView {
 		this.registerDomEvent(this.viewportEl, 'pointerdown', (evt: PointerEvent) => {
 			const rawTarget = evt.targetNode;
 			let target = rawTarget?.instanceOf(Element) ? rawTarget : rawTarget?.parentElement;
-			if (!target || this.emptyStateEl.contains(target)) return;
+			if (!target || this.emptyStateEl.contains(target) || target.closest('.sm-link-nav')) return;
 			const overview = this.overviewBtn.contains(target);
 			if (overview) {
 				evt.preventDefault();
@@ -1409,7 +1559,10 @@ export class SproutMapView extends TextFileView {
 			if (action) {
 				evt.preventDefault();
 				evt.stopPropagation();
-				action.run();
+				if (action.control.getAttribute('data-action') === 'cross-line') {
+					// A drag that starts over a line should still pan the canvas.
+					pressed = new TouchAction(win, evt, action.control, action.run);
+				} else action.run();
 				return;
 			}
 
@@ -1548,10 +1701,21 @@ export class SproutMapView extends TextFileView {
 			this.openContextMenu(evt, nodeId);
 		});
 
+		// Hover is temporary. Moving to the canvas restores the keyboard/touch selection.
+		this.registerDomEvent(this.stageEl, 'pointerover', evt => {
+			if (!this.linkLayer || evt.pointerType === 'touch' || this.drag || pressed || this.linkPanel?.isOpen()) return;
+			if ((evt.target as Element).closest('[data-action="cross-line"]')) return;
+			const id = (evt.target as Element).closest('g.pele-node')?.getAttribute('data-id');
+			this.linkLayer.show(id ?? this.selectedId);
+		});
+		this.registerDomEvent(this.stageEl, 'pointerleave', () => {
+			if (!this.linkPanel?.isOpen()) this.linkLayer?.show(this.selectedId);
+		});
+
 		// Native Obsidian hover preview for wikilinks inside topics.
 		this.registerDomEvent(this.viewportEl, 'mouseover', (evt: MouseEvent) => {
 			const target = evt.target as Element | null;
-			if (target?.closest('.sm-preview')) return;
+			if (target?.closest('.sm-preview, .sm-cross-badge') || this.linkNav?.source) return;
 			const nodeEl = target?.closest('g.pele-node.sm-has-link');
 			if (!nodeEl || !this.file) return;
 			const id = nodeEl.getAttribute('data-id');
@@ -1576,6 +1740,13 @@ export class SproutMapView extends TextFileView {
 			if (target?.instanceOf(Element) && (evt.key === 'Enter' || evt.key === ' ')) {
 				const index = this.previewIndex(target);
 				const id = target.closest('g.pele-node')?.getAttribute('data-id');
+				if (id && target.closest('.sm-cross-badge')) {
+					evt.preventDefault();
+					evt.stopPropagation();
+					if (this.linkNav?.source) this.finishLink(id);
+					else this.openLinks(id);
+					return;
+				}
 				if (id && index !== undefined) {
 					evt.preventDefault();
 					evt.stopPropagation();
@@ -1620,6 +1791,25 @@ export class SproutMapView extends TextFileView {
 			this.selectedId && findNode(this.doc.root, this.selectedId) ? this.selectedId : this.doc.root.id;
 		this.selectedId = validSelected;
 		const currentId = validSelected;
+		if (!this.linkNav?.source && (key === 'ContextMenu' || (key === 'F10' && evt.shiftKey))) {
+			const rect = this.rendered?.nodes.get(currentId)?.el.getBoundingClientRect();
+			if (rect) {
+				evt.preventDefault();
+				this.openContextMenuAt(rect.left + rect.width / 2, rect.bottom, currentId);
+			}
+			return;
+		}
+		if (this.linkNav?.source && !mod) {
+			if (key === 'Escape') this.linkNav.cancel();
+			else if (key === 'Enter') this.finishLink(currentId);
+			else if (key.startsWith('Arrow') && !evt.altKey && this.rendered) {
+				const dir = key.slice(5).toLowerCase() as NavDirection;
+				const next = findSpatialNeighbor(this.doc, this.rendered.nodes, currentId, dir, this.collapsedIds, this.getCurrentLayout());
+				if (next) this.selectNode(next, true);
+			} else if (key === 'Tab') return;
+			evt.preventDefault();
+			return;
+		}
 
 		// Escape closes image preview, Tag Highlight Mode, or Focus Mode.
 		if (key === 'Escape' && !mod) {
@@ -1847,6 +2037,7 @@ export class SproutMapView extends TextFileView {
 				this.excerpts.beginRender();
 				this.stageEl.empty();
 				this.rendered = null;
+				this.linkLayer = undefined;
 				this.renderPending = true;
 			}
 			this.syncLinkedEditor();
@@ -1872,8 +2063,10 @@ export class SproutMapView extends TextFileView {
 		const style = this.style();
 		if (style.layout !== 'balanced') this.balancedSplit = undefined;
 		this.excerpts.beginRender();
+		const graph = this.connections();
 		this.rendered = renderMindmapInto(this.stageEl, {
 			doc: this.doc,
+			related: style.crossLinks === 'hidden' ? undefined : graph,
 			fileTitle: this.file?.basename ?? t('untitledNote'),
 			selectedId: this.selectedId,
 			collapsedIds: this.collapsedIds,
@@ -1896,6 +2089,8 @@ export class SproutMapView extends TextFileView {
 		});
 
 		this.renderedStyle = { ...style };
+		this.linkLayer = graph.links.length ? new CrossLinkLayer(this.rendered, graph, style.layout, style.crossLinks, this.renderPrefix) : undefined;
+		this.linkLayer?.show(this.selectedId);
 		if (style.layout === 'balanced') {
 			const nodes = this.rendered.nodes;
 			this.balancedSplit = this.doc.root.children.filter(child => nodes.get(child.id)?.side === 1).length;
@@ -2133,6 +2328,7 @@ export class SproutMapView extends TextFileView {
 		}
 		const previousId = this.selectedId;
 		this.selectedId = id;
+		this.linkLayer?.show(id);
 		if (this.rendered) {
 			updateSelection(this.rendered, previousId, id, this.getCurrentLayout(),
 				this.focusMode ? this.computeFocusedIds() : undefined);
@@ -2161,17 +2357,24 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private commitChange(change?: { task: string; previous: string | null } | { node: MapNode; previous: string }, anchor = this.selectedId): void {
+		this.linkPanel?.close();
+		this.linkNav?.cancel();
 		this.endDrag(true);
+		if (!change || !('task' in change)) this.graph = undefined;
 		this.restoreVisibleSelection();
 		const serialized = serializeDoc(this.doc);
 		this.doc.references = serialized.text.includes(']:') ? linkDefinitions(serialized.text.split(this.doc.eol)) : undefined;
+		this.linkNav?.reconcile(id => {
+			const node = this.connections().nodes.get(id);
+			return node ? this.topicName(node) : undefined;
+		});
 		this.data = serialized.text;
 		this.lastSavedText = serialized.text;
 		this.requestSave();
 		this.updateHistoryUi();
 		const patched = change && this.rendered && ('task' in change
 			? updateTask(this.rendered, this.doc.root, change.task, change.previous)
-			: this.fontFamily && this.renderedStyle && patchPlainLabel(this.rendered, change.node, change.previous,
+			: !change.node.marker.startsWith('#') && this.fontFamily && this.renderedStyle && patchPlainLabel(this.rendered, change.node, change.previous,
 				this.widths, this.renderedStyle.fontSize, this.fontFamily, this.renderedStyle.maxNodeWidth));
 		if (patched) {
 			this.updateMobileActions();
@@ -2294,6 +2497,7 @@ export class SproutMapView extends TextFileView {
 			this.collapsedIds.add(id);
 		}
 		this.searchUnfolded.delete(id);
+		this.linkNav?.keepFold(id);
 		this.restoreVisibleSelection();
 		this.redrawAt(id);
 	}
@@ -2312,9 +2516,15 @@ export class SproutMapView extends TextFileView {
 		if (this.locked || version !== this.accessVersion || doc !== this.doc) return;
 		const incoming = parseOutline(clip);
 		if (incoming.length === 0) return;
+		if (!remapPastedBlocks(this.doc, incoming, path => this.linksHere(path))) {
+			new Notice(t('crossLinkAmbiguous'));
+			return;
+		}
 		const before = this.snapshot();
+		const graph = this.connections();
 		const first = pasteSubtree(this.doc, targetId, incoming);
 		if (!first) return;
+		if (!this.preserveHeadingTargets(graph, before.root)) return;
 		this.pushUndo(before);
 		this.collapsedIds.delete(targetId);
 		this.selectedId = first.id;
@@ -2349,7 +2559,7 @@ export class SproutMapView extends TextFileView {
 		// The input overlay uses the final coordinates, even during a rapid edit after folding.
 		if (!isNew) this.stopLayoutMotion();
 		const isVirtualRoot = this.doc.mode === 'file' && nodeId === this.doc.root.id;
-		const existingText = isVirtualRoot ? (this.file?.basename ?? '') : node.text;
+		const existingText = isVirtualRoot ? (this.file?.basename ?? '') : editableTitle(node.text);
 		const initialText = opts?.seedText !== undefined ? opts.seedText : existingText;
 		const scale = this.viewport.scale;
 		const pos = this.viewport.svgToViewport(layout.svgX, layout.svgY);
@@ -2425,14 +2635,34 @@ export class SproutMapView extends TextFileView {
 			this.viewportEl.focus({ preventScroll: true });
 			return;
 		}
-		if (isNew) this.draft = undefined;
-
 		const previous = node.text;
+		if (!value && editableTitle(previous) !== previous) new Notice(t('crossLinkInvalid'));
+		value = preserveBlockId(previous, value);
 		const changed = value !== previous;
 		if (changed) {
-			if (!isNew) this.pushUndo();
+			const suffix = node.marker.startsWith('#') && !node.section?.suffix.trim() ? headingSuffix(value) : '';
+			const anchor = blockId(value.slice(0, value.length - suffix.length));
+			if (anchor && anchor !== blockId(previous) && this.connections().blocks.has(anchor)) {
+				if (isNew) this.cancelDraft(nodeId);
+				this.rendered?.nodes.get(nodeId)?.el.classList.remove('sm-editing');
+				new Notice(t('crossLinkAmbiguous'));
+				this.viewportEl.focus({ preventScroll: true });
+				return;
+			}
+			const before = !isNew ? this.snapshot() : undefined;
+			const graph = node.marker.startsWith('#') ? this.connections() : undefined;
 			node.text = value;
+			if (graph && !refreshHeadingLinks(this.doc, graph)) {
+				node.text = previous;
+				if (isNew) this.cancelDraft(nodeId);
+				this.rendered?.nodes.get(nodeId)?.el.classList.remove('sm-editing');
+				new Notice(t('crossLinkRename'));
+				this.viewportEl.focus({ preventScroll: true });
+				return;
+			}
+			if (before) this.pushUndo(before);
 		}
+		if (isNew) this.draft = undefined;
 
 		// Snapshot the edited text before inserting the next node, but publish both changes once.
 		if (action === 'add-child') {
@@ -2451,6 +2681,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private syncEditorPosition(): void {
+		this.positionLinks();
 		const activeId = this.editor.activeNodeId;
 		const layout = activeId ? this.rendered?.nodes.get(activeId) : undefined;
 		if (!Platform.isMobile && layout) {
@@ -2471,8 +2702,18 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private quickAction(target: Element): { id: string; control: Element; run: () => void; hold?: () => void } | null {
-		const id = target.closest('g.pele-node')?.getAttribute('data-id');
+		const topic = target.closest('g.pele-node');
+		const id = topic?.getAttribute('data-id');
 		const control = target.closest('[data-action], svg.pele-icon');
+		if (control?.getAttribute('data-action') === 'cross-line' && !this.linkNav?.source) {
+			const from = control.getAttribute('data-from'), to = control.getAttribute('data-to');
+			if (!from || !to) return null;
+			const origin = this.selectedId === to ? to : from;
+			return { id: origin, control, run: () => this.openLinks(origin, origin === from ? to : from) };
+		}
+		if (topic && id && this.linkNav?.source && control?.getAttribute('data-action') !== 'toggle-collapse') {
+			return { id, control: topic, run: () => this.finishLink(id) };
+		}
 		if (!id || !control) return null;
 		const icon = control.getAttribute('data-icon');
 		if (this.locked && icon?.startsWith('task-')) return null;
@@ -2481,6 +2722,7 @@ export class SproutMapView extends TextFileView {
 			this.toggleTask(id, true);
 		} };
 		const action = control.getAttribute('data-action');
+		if (action === 'cross-links') return { id, control, run: () => this.openLinks(id) };
 		if (icon === 'image' || action === 'preview-image') return { id, control, run: () => {
 			this.selectNode(id, false);
 			this.openImagePreview(id);
@@ -2562,10 +2804,20 @@ export class SproutMapView extends TextFileView {
 		return hit;
 	}
 
+	private preserveHeadingTargets(graph: CrossLinks, original: MapNode): boolean {
+		if (refreshHeadingLinks(this.doc, graph)) return true;
+		this.doc.root = original;
+		this.graph = undefined;
+		new Notice(t('crossLinkRename'));
+		return false;
+	}
+
 	private moveBranch(source: string, destination: string): boolean {
 		if (this.locked) return false;
 		const before = this.snapshot();
+		const graph = this.connections();
 		if (!reparentNode(this.doc, source, destination)) return false;
+		if (graph.nodes.get(source)?.marker.startsWith('#') && !this.preserveHeadingTargets(graph, before.root)) return false;
 		this.pushUndo(before);
 		for (const ancestor of pathTo(this.doc.root, destination) ?? []) this.collapsedIds.delete(ancestor.id);
 		this.selectedId = source;
@@ -2698,6 +2950,14 @@ export class SproutMapView extends TextFileView {
 			const link = node && !isVirtualRoot ? this.eventLink(node, evt) : null;
 			const img = node && !isVirtualRoot ? topicImage(node, this.doc.references) : null;
 			const nodeTags = node && !isVirtualRoot ? topicInline(node, this.doc.references).tags : [];
+
+			if (node && !isVirtualRoot) {
+				const count = this.connections().neighbours.get(nodeId)?.size;
+				if (count) menu.addItem(item => item.setTitle(t('crossLinks') + ' (' + count + ')').setIcon('link')
+					.onClick(() => this.deferAfterMenu(() => this.openLinks(nodeId))));
+				if (!this.locked) menu.addItem(item => item.setTitle(t('crossLinkTo')).setIcon('link-2')
+					.onClick(() => this.deferAfterMenu(() => this.startLink(nodeId))));
+			}
 
 			if (this.locked) {
 				if (node && (node.notes.some(l => l.trim()) || node.section?.tail.some(l => l.trim()))) {
@@ -2916,7 +3176,16 @@ export class SproutMapView extends TextFileView {
 		);
 	}
 
+	private includeLinks(): boolean {
+		return this.exportLinks ?? (this.style().crossLinks !== 'hidden');
+	}
+
 	private addExportItems(menu: Menu): void {
+		if (this.linkLayer?.hasVisibleLinks) {
+			menu.addItem(item => item.setTitle(t('crossLinkExport')).setIcon('link').setChecked(this.includeLinks())
+				.onClick(() => { this.exportLinks = !this.includeLinks(); }));
+			menu.addSeparator();
+		}
 		menu.addItem((item) =>
 			item
 				.setTitle(t('ctxCopyMapMd'))
@@ -3179,11 +3448,23 @@ export class SproutMapView extends TextFileView {
 		const index = this.getLineIndex();
 		const line = id ? (index.byId.get(id) ?? null) : null;
 		const sent = this.linkedSent;
-		if (!force && sent && sent.id === id && sent.line === line) return;
+		const peers = this.relatedLines(index);
+		const related = JSON.stringify(peers);
+		if (!force && sent && sent.id === id && sent.line === line && sent.related === related) return;
 		// Only a new selection scrolls the editor; opening the map or reloading the note never does.
 		const scroll = !!sent && sent.id !== id;
-		showLinkedLine(path, line, line === null ? null : (index.lines[line] ?? null), scroll);
-		this.linkedSent = { id, line };
+		showLinkedLine(path, line, line === null ? null : (index.lines[line] ?? null), scroll, peers);
+		this.linkedSent = { id, line, related };
+	}
+
+	private relatedLines(index: LineIndex) {
+		const peers: { line: number; text: string }[] = [];
+		if (!this.selectedId || this.style().crossLinks === 'hidden') return peers;
+		for (const id of this.connections().neighbours.get(this.selectedId)?.keys() ?? []) {
+			const line = index.byId.get(id);
+			if (line !== undefined) peers.push({ line, text: index.lines[line]! });
+		}
+		return peers;
 	}
 
 	private restoreVisibleSelection(): void {

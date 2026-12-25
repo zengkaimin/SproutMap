@@ -3,7 +3,7 @@ import type { ViewportController } from './viewport';
 
 export const TAP_SLOP = 8;
 export const DRAG_DELAY = 180;
-const CONTROL = '[data-action="add-child"], [data-action="toggle-collapse"], [data-action="edit-note"], ' +
+const CONTROL = '[data-action="cross-links"], [data-action="cross-line"], [data-action="add-child"], [data-action="toggle-collapse"], [data-action="edit-note"], ' +
 	'[data-action="highlight-tag"], [data-action="preview-image"], svg.pele-icon[data-icon="image"], svg.pele-icon[data-icon^="task-"]';
 
 export function touchIntent(distance: number, elapsed: number, movable: boolean): 'wait' | 'pan' | 'drag' {

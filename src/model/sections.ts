@@ -1,5 +1,9 @@
 import type { MapNode } from './types';
 
+export function headingSuffix(raw: string): string {
+	return /(?:[ \t]+#+)?[ \t]*$/.exec(raw)?.[0] ?? '';
+}
+
 export function headingLevel(node: MapNode): number {
 	return node.marker.startsWith('#') ? node.marker.length : 0;
 }

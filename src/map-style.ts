@@ -5,6 +5,7 @@ import {
 	ALL_NODE_STYLES,
 	ALL_PALETTES,
 	ALL_SPACINGS,
+	CROSS_LINK_MODES,
 	DEFAULT_SETTINGS,
 	FONT_SIZE_RANGE,
 	MAX_WIDTH_RANGE,
@@ -14,13 +15,14 @@ import {
 
 import { loadNoteAccess } from './map-access';
 
-const STYLE_KEYS = ['layout', 'palette', 'nodeStyle', 'branchStyle', 'branchShape', 'spacing', 'fontSize', 'maxNodeWidth'] as const;
+const STYLE_KEYS = ['layout', 'palette', 'nodeStyle', 'branchStyle', 'branchShape', 'spacing', 'fontSize', 'maxNodeWidth', 'crossLinks'] as const;
 
 const oneOf = <T>(values: readonly T[], value: unknown): value is T => values.includes(value as T);
 const inRange = (range: { min: number; max: number }, value: unknown): value is number =>
 	typeof value === 'number' && Number.isFinite(value) && value >= range.min && value <= range.max;
 
 const VALID: Record<keyof MapStyle, (value: unknown) => boolean> = {
+	crossLinks: (v) => oneOf(CROSS_LINK_MODES, v),
 	layout: (v) => oneOf(ALL_LAYOUTS, v),
 	palette: (v) => oneOf(ALL_PALETTES, v),
 	nodeStyle: (v) => oneOf(ALL_NODE_STYLES, v),
@@ -49,6 +51,7 @@ export function needsMapRender(previous: MapStyle | undefined, next: MapStyle): 
 
 export function defaultStyle(settings: SproutMapSettings): MapStyle {
 	return {
+		crossLinks: settings.crossLinks,
 		layout: settings.defaultLayout,
 		palette: settings.palette,
 		nodeStyle: settings.nodeStyle,

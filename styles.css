@@ -26,6 +26,7 @@
 	--pele-font-mono: var(--font-monospace);
 	--pele-bold-weight: 600;
 	--pele-radius: 14px;
+	--sm-cross-color: #2368bd;
 
 	/* Linear-inspired family surface & accent tokens (shared with CSV Deck) */
 	--sm-border: color-mix(in srgb, var(--background-modifier-border) 62%, transparent);
@@ -320,6 +321,57 @@
 	opacity: 1;
 	filter: none;
 }
+
+/* Relationships stay behind the tree. The badge, not a thin path, is the touch target. */
+.theme-dark .sprout-map-container {
+	--sm-cross-color: #82baff;
+}
+
+.sprout-map-stage .sm-cross-links {
+	pointer-events: none;
+	fill: none;
+	stroke: var(--sm-cross-color);
+	stroke-width: 1.55px;
+	stroke-linecap: round;
+	stroke-dasharray: 5 5;
+}
+
+.sprout-map-stage .sm-cross-line { opacity: 0.74; }
+.sprout-map-stage:not(.sm-overview) [data-action="cross-line"] {
+	stroke: transparent;
+	stroke-dasharray: none;
+	stroke-width: 10px;
+	pointer-events: stroke;
+	cursor: pointer;
+}
+.sprout-map-stage [data-action="cross-line"]:hover + .sm-cross-line { stroke-width: 2.5px; opacity: 1; }
+.sprout-map-stage .sm-cross-links.has-active .sm-cross-line:not(.is-active) { opacity: 0.43; }
+.sprout-map-stage svg.sm-focus-mode .sm-cross-line:not(.is-active) { opacity: 0.19; }
+.sprout-map-stage .sm-cross-line.is-active { opacity: 1; stroke-width: 2px; }
+
+.sprout-map-stage svg.sm-focus-mode g.pele-node.sm-cross-related {
+	opacity: 1;
+	filter: none;
+}
+
+.sprout-map-stage g.pele-node.sm-cross-related:not(.sm-selected, .sm-drop-target) > rect.sm-ring {
+	stroke: var(--sm-cross-color);
+	stroke-width: 1.6px;
+	stroke-dasharray: 4 3;
+}
+
+.sprout-map-stage .sm-cross-badge {
+	color: var(--sm-cross-color);
+	cursor: pointer;
+	outline: none;
+	pointer-events: all;
+}
+
+.sprout-map-stage .sm-cross-badge rect { fill-opacity: 0.09; }
+.sprout-map-stage :is(.sm-cross-related, .sm-selected) .sm-cross-badge rect,
+.sprout-map-stage .sm-cross-badge:is(:hover, .sm-touch-pressed) rect { fill-opacity: 0.19; }
+.sprout-map-stage .sm-cross-badge:focus-visible rect { stroke: currentColor; }
+.sprout-map-stage.sm-overview .sm-cross-badge { visibility: hidden; }
 
 /* ---------- Node Aesthetics & States ---------- */
 
@@ -1638,7 +1690,124 @@
 	stroke-width: 2.2px;
 }
 
-/* The topic selected in a mind map beside this Markdown editor. */
+/* The selected topic and its neighbours in a linked Markdown editor. */
+.markdown-source-view.mod-cm6 .cm-line.sprout-map-related-line {
+	background-color: color-mix(in srgb, var(--color-blue, #3885cf) 9%, transparent);
+	border-radius: 4px;
+}
+
+.sm-links-panel, .sm-link-nav {
+	position: absolute;
+	display: flex;
+	box-sizing: border-box;
+	background: var(--background-primary);
+	color: var(--text-normal);
+	box-shadow: var(--sm-elevated-shadow);
+	border: 1px solid var(--sm-border);
+	border-radius: 12px;
+	cursor: default;
+	font-size: 13px;
+	line-height: 1.4;
+}
+
+.sm-link-nav {
+	top: 12px;
+	left: 12px;
+	z-index: 12;
+	align-items: center;
+	max-width: calc(100% - 88px);
+	padding: 4px;
+	gap: 4px;
+}
+.sm-link-nav.is-hidden { display: none; }
+.sm-link-nav > span { padding: 0 6px; }
+
+.sm-links-panel {
+	outline: none;
+	z-index: 42;
+	left: var(--sm-links-x, 8px);
+	top: var(--sm-links-y, 8px);
+	width: min(332px, 100% - 16px);
+	max-height: min(418px, 100% - var(--sm-status-clear, 0px) - 16px);
+	flex-direction: column;
+	overflow: hidden;
+}
+
+.sprout-map-container :is(.sm-links-panel, .sm-link-nav) button {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: auto;
+	min-height: 32px;
+	padding: 6px 8px;
+	gap: 7px;
+	background: transparent;
+	color: var(--text-normal);
+	border: 0;
+	border-radius: 7px;
+	box-shadow: none;
+	cursor: pointer;
+	font-size: inherit;
+	line-height: inherit;
+}
+
+.sprout-map-container :is(.sm-links-panel, .sm-link-nav) button:hover { background: var(--background-modifier-hover); }
+.sprout-map-container :is(.sm-links-panel, .sm-link-nav) button:focus-visible { box-shadow: inset 0 0 0 2px var(--sm-cross-color); }
+.sprout-map-container :is(.sm-links-panel, .sm-link-nav) svg { width: 16px; height: 16px; display: block; }
+.sm-links-symbol, .sm-links-target > span:first-child { color: var(--sm-cross-color); }
+
+.sm-links-head, .sm-links-row {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+}
+.sm-links-head {
+	flex: none;
+	padding: 6px 6px 6px 14px;
+	border-bottom: 1px solid var(--sm-border);
+}
+.sm-links-title, .sm-link-nav button, .sm-link-nav button span:last-child,
+.sm-links-copy, .sm-links-copy > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.sm-links-title { font-weight: 600; flex: 1 1 auto; }
+.sm-links-count, .sm-links-section, .sm-links-path { color: var(--text-muted); font-size: 12px; }
+.sm-links-section { padding: 6px 9px 3px; font-weight: 550; }
+.sm-links-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px 6px; }
+.sm-links-copy, .sm-links-copy > span { display: block; }
+.sprout-map-container .sm-links-panel .sm-links-target { flex: 1 1 0; min-width: 0; gap: 9px; text-align: start; justify-content: flex-start; }
+.sprout-map-container .sm-links-panel .sm-links-target.is-active { background: color-mix(in srgb, var(--sm-cross-color) 10%, transparent); }
+.sprout-map-container .sm-links-panel .sm-links-button { color: var(--text-muted); flex: none; }
+.sprout-map-container .sm-links-panel .sm-links-unlink:hover { color: var(--text-error); }
+.sprout-map-container .sm-links-panel .sm-links-add { color: var(--sm-cross-color); margin: 0 6px 6px; flex: none; }
+
+.sm-is-mobile .sm-links-panel {
+	inset: auto 8px calc(8px + var(--sm-status-clear, 0px)) 8px;
+	width: auto;
+	max-height: min(70%, 480px);
+	padding-bottom: env(safe-area-inset-bottom);
+	font-size: 15px;
+}
+.sm-is-mobile .sm-link-nav { max-width: calc(100% - 24px); }
+.sm-is-mobile .sm-link-nav button { flex: none; max-width: 100%; }
+.sm-is-mobile :is(.sm-link-nav, .sm-links-panel) button { min-height: 44px; min-width: 44px; }
+@container sprout-map (max-width: 540px) {
+	.sm-links-panel {
+		inset: auto 8px calc(8px + var(--sm-status-clear, 0px)) 8px;
+		width: auto;
+		max-height: min(78%, 440px);
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.sm-links-panel { animation: sm-pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1); }
+	.sm-is-mobile .sm-links-panel { animation: sm-sheet-up 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+}
+
 /* The line of the topic selected in the map. An outline, like the selected topic in the map, keeps it
    distinct from a theme's active-line tint and from a text selection. It starts just before the list
    marker (--sm-linked-inset, measured in editor-link.ts) so nested topics read as outliner blocks. */

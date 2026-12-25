@@ -9,6 +9,8 @@ import {
 	ALL_SPACINGS,
 	BRANCH_SHAPE_LABEL_KEYS,
 	BRANCH_STYLE_LABEL_KEYS,
+	CROSS_LINK_LABELS,
+	CROSS_LINK_MODES,
 	FONT_SIZE_RANGE,
 	LAYOUT_LABEL_KEYS,
 	LAYOUT_TILE_KEYS,
@@ -174,6 +176,8 @@ export class StylePanel {
 			})), 'sm-style-tiles');
 		this.choices(body, 'panelSpacing', 'spacing', style.spacing,
 			ALL_SPACINGS.map((value) => ({ value, label: t(SPACING_LABEL_KEYS[value]) })));
+		this.choices(body, 'crossLinks', 'crossLinks', style.crossLinks,
+			CROSS_LINK_MODES.map(value => ({ value, label: t(CROSS_LINK_LABELS[value]) })));
 		const ownBranches = style.layout === 'compact' || style.layout === 'radial';
 		this.choices(body, 'panelBranchType', 'branchShape', style.branchShape,
 			ALL_BRANCH_SHAPES.map((value) => ({ value, label: t(BRANCH_SHAPE_LABEL_KEYS[value]) })), '', ownBranches);

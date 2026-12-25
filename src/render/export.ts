@@ -1,4 +1,5 @@
 import type { NodeStyleId } from '../settings';
+import type { CrossLinkLayer } from './cross-link-layer';
 
 export class PngSizeError extends Error {}
 
@@ -18,6 +19,12 @@ function readVar(styles: CSSStyleDeclaration, name: string, fallback: string): s
 	return value || fallback;
 }
 
+function imageWidth(svg: SVGSVGElement, links?: CrossLinkLayer): number {
+	// The optional rail is prepended to the tree. Preflight stays constant-time.
+	const original = svg.firstElementChild?.getAttribute('data-tree-width');
+	return links?.exportWidth ?? (Number.parseFloat(original ?? svg.getAttribute('width') ?? '800') || 800);
+}
+
 /**
  * Produces a self-contained SVG string with resolved Obsidian/Pele theme colors
  * and interactive chrome stripped, suitable for SVG download or PNG rasterization.
@@ -27,6 +34,7 @@ export function buildStandaloneSvg(
 	containerEl: HTMLElement,
 	nodeStyle: NodeStyleId,
 	raster?: { width: number; height: number },
+	crossLinks?: CrossLinkLayer,
 ): { svg: string; width: number; height: number } {
 	const styles = getComputedStyle(containerEl);
 	const bg = readVar(styles, '--background-primary', '#ffffff');
@@ -48,6 +56,10 @@ export function buildStandaloneSvg(
 
 	const clone = svgEl.cloneNode(true) as SVGSVGElement;
 	clone.classList.remove('sm-focus-mode');
+	clone.querySelector('.sm-cross-links')?.remove();
+	clone.querySelectorAll('.sm-cross-badge').forEach(el => (el.closest('svg.pele-math') ?? el).remove());
+	clone.querySelectorAll('.sm-cross-related').forEach(el => el.classList.remove('sm-cross-related'));
+	crossLinks?.exportInto(clone);
 	// Remove transcluded text, rather than hiding it with CSS: SVG files are searchable.
 	clone.querySelectorAll('.sm-embed-excerpt').forEach(el => el.remove());
 	clone.querySelectorAll('.sm-preview-note').forEach(group => {
@@ -94,8 +106,12 @@ export function buildStandaloneSvg(
 		el.classList.remove('sm-editing', 'sm-dragging', 'sm-drop-target', 'sm-selected');
 	});
 
-	const width = Number.parseFloat(clone.getAttribute('width') ?? '800') || 800;
+	const width = imageWidth(svgEl, crossLinks);
 	const height = Number.parseFloat(clone.getAttribute('height') ?? '500') || 500;
+	if (width !== Number.parseFloat(clone.getAttribute('width') ?? '')) {
+		clone.setAttribute('width', String(width));
+		clone.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+	}
 	clone.setAttribute('xmlns', SVG_NS);
 	// Bound the SVG decoder's intrinsic size too. Its viewBox and artwork stay in map units.
 	if (raster) {
@@ -125,6 +141,7 @@ export function buildStandaloneSvg(
 			font-family: ${font};
 		}
 		.pele-edges { stroke-linecap: round; stroke-linejoin: round; }
+		.sm-cross-line { fill: none; stroke: ${readVar(styles, '--sm-cross-color', '#2975d1')}; stroke-width: 1.6; stroke-dasharray: 5 5; stroke-linecap: round; }
 		.pele-edge { stroke-width: 1.6px; stroke-opacity: 0.85; }
 		.pele-edge.sm-edge-primary { stroke-width: 2.1px; stroke-opacity: 0.92; }
 		.pele-edge.sm-edge-deep { stroke-width: 1.35px; stroke-opacity: 0.78; }
@@ -164,9 +181,10 @@ export function buildStandaloneSvg(
 }
 
 /** Both clipboard and download must preflight before cloning or decoding the SVG. */
-export async function mapToPng(svg: SVGSVGElement, container: HTMLElement, style: NodeStyleId, mobile: boolean): Promise<Blob> {
-	const size = pngSize(Number(svg.getAttribute('width')), Number(svg.getAttribute('height')), mobile);
-	const standalone = buildStandaloneSvg(svg, container, style, size);
+export async function mapToPng(svg: SVGSVGElement, container: HTMLElement, style: NodeStyleId, mobile: boolean,
+	crossLinks?: CrossLinkLayer): Promise<Blob> {
+	const size = pngSize(imageWidth(svg, crossLinks), Number(svg.getAttribute('height')), mobile);
+	const standalone = buildStandaloneSvg(svg, container, style, size, crossLinks);
 	const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(standalone.svg);
 	const img = new Image();
 	await new Promise<void>((resolve, reject) => {

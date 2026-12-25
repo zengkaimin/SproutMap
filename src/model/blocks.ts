@@ -3,11 +3,11 @@ const ITEM = /^(?:[-*+]|\d{1,9}[.)])\s+(?:\[.\]\s+)?/;
 
 function unclosedComment(line: string): string {
 	if (!line.includes('%%') && !line.includes('<!--')) return '';
-	const delimiters = /\\.|\x60+|%%|<!--/g;
+	const delimiters = /\\.|\[\[[^\]]+\]\]|\x60+|%%|<!--/g;
 	let match: RegExpExecArray | null;
 	while ((match = delimiters.exec(line))) {
 		const open = match[0];
-		if (open.startsWith('\\')) continue;
+		if (open.startsWith('\\') || open.startsWith('[[')) continue;
 		const end = open === '<!--' ? '-->' : open;
 		const index = line.indexOf(end, delimiters.lastIndex);
 		if (index >= 0) delimiters.lastIndex = index + end.length;

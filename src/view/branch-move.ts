@@ -30,7 +30,7 @@ export function moveTargets(doc: MapDoc, source: string): Map<string, MapNode> {
 }
 
 export function chooseDestination(app: App, doc: MapDoc, title: string, targets: Map<string, MapNode>,
-	choose: (id: string) => void, closed?: () => void): SuggestModal<string> {
+	choose: (id: string) => void, closed?: () => void, placeholder = t('moveDestination')): SuggestModal<string> {
 	const paths = new Map<string, string>();
 	const duplicates = new Map<string, string[]>();
 	function visit(node: MapNode, prefix: string) {
@@ -63,7 +63,7 @@ export function chooseDestination(app: App, doc: MapDoc, title: string, targets:
 		}
 	}
 	const modal = new Destinations(app);
-	modal.setPlaceholder(t('moveDestination'));
+	modal.setPlaceholder(placeholder);
 	modal.open();
 	return modal;
 }
