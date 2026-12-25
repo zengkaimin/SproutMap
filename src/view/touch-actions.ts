@@ -23,8 +23,9 @@ export function touchTarget(view: HTMLElement, map: RenderedMap | null, viewport
 	if (group?.classList.contains('sm-editing')) return view;
 	const exact = target.closest(CONTROL);
 	// At overview scale tiny icons select their topic. The action bar remains full size.
-	if (viewport.scale < 0.4 && group && exact) return group;
-	if (exact || viewport.scale < 0.4 || target.closest('text, .sm-preview, .sm-inline')) return target;
+	const overview = viewport.isOverview;
+	if (overview && group && exact) return group;
+	if (exact || overview || target.closest('text, .sm-preview, .sm-inline')) return target;
 
 	const bounds = view.getBoundingClientRect();
 	const local = viewport.viewportToSvg(x - bounds.left, y - bounds.top);

@@ -27,6 +27,9 @@
 	--pele-bold-weight: 600;
 	--pele-radius: 14px;
 	--sm-cross-color: #2368bd;
+	--sm-badge-ink: #1d538f;
+	--sm-badge-surface: #e7f1ff;
+	--sm-badge-active: #124576;
 
 	/* Linear-inspired family surface & accent tokens (shared with CSV Deck) */
 	--sm-border: color-mix(in srgb, var(--background-modifier-border) 62%, transparent);
@@ -230,6 +233,13 @@
 	initial-value: 1;
 }
 
+.sprout-map-stage > svg.sm-measure-rows {
+	position: absolute;
+	inset: 0;
+	visibility: hidden;
+	pointer-events: none;
+}
+
 .sprout-map-stage {
 	position: absolute;
 	top: 0;
@@ -325,6 +335,9 @@
 /* Relationships stay behind the tree. The badge, not a thin path, is the touch target. */
 .theme-dark .sprout-map-container {
 	--sm-cross-color: #82baff;
+	--sm-badge-ink: #aad3ff;
+	--sm-badge-surface: #183452;
+	--sm-badge-active: #d4eaff;
 }
 
 .sprout-map-stage .sm-cross-links {
@@ -361,15 +374,18 @@
 }
 
 .sprout-map-stage .sm-cross-badge {
-	color: var(--sm-cross-color);
+	color: var(--sm-badge-ink);
 	cursor: pointer;
 	outline: none;
 	pointer-events: all;
 }
 
-.sprout-map-stage .sm-cross-badge rect { fill-opacity: 0.09; }
-.sprout-map-stage :is(.sm-cross-related, .sm-selected) .sm-cross-badge rect,
-.sprout-map-stage .sm-cross-badge:is(:hover, .sm-touch-pressed) rect { fill-opacity: 0.19; }
+.sprout-map-stage .sm-cross-badge rect {
+	fill: var(--sm-badge-surface);
+	fill-opacity: 1;
+}
+.sprout-map-stage :is(.sm-cross-related, .sm-selected) .sm-cross-badge,
+.sprout-map-stage .sm-cross-badge:is(:hover, .sm-touch-pressed) { color: var(--sm-badge-active); }
 .sprout-map-stage .sm-cross-badge:focus-visible rect { stroke: currentColor; }
 .sprout-map-stage.sm-overview .sm-cross-badge { visibility: hidden; }
 
@@ -821,8 +837,8 @@
 
 .sprout-map-inline-editor {
 	position: absolute;
-	left: var(--sm-edit-x, 0px);
-	top: var(--sm-edit-y, 0px);
+	left: clamp(var(--sm-edit-inset-x, 0px), var(--sm-edit-x, 0px), 100% - var(--sm-edit-inset-x, 0px));
+	top: clamp(var(--sm-edit-inset-y, 0px), var(--sm-edit-y, 0px), 100% - var(--sm-edit-inset-y, 0px));
 	transform: translate(-50%, -50%);
 	z-index: 30;
 	display: grid;
@@ -1531,8 +1547,17 @@
 	border-top: 1px solid var(--sm-border);
 }
 
+.sm-style-body.has-more + .sm-style-foot {
+	position: relative;
+	box-shadow: 0 -4px 10px -4px rgb(0 0 0 / 18%);
+}
+
+.theme-dark .sm-style-body.has-more + .sm-style-foot {
+	box-shadow: 0 -4px 10px -4px rgb(0 0 0 / 46%);
+}
+
 .sm-style-scope {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	font-size: 11.5px;
 }
 
@@ -1710,17 +1735,29 @@
 	line-height: 1.4;
 }
 
+/* Share the available width with the link count and the expanding overview label. */
+.sm-map-actions {
+	position: absolute;
+	inset: 0;
+	z-index: 14;
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	pointer-events: none;
+}
+
 .sm-link-nav {
-	top: 12px;
-	left: 12px;
-	z-index: 12;
+	position: relative;
+	margin-block-start: 12px;
+	margin-inline-start: 12px;
+	min-width: 0;
+	pointer-events: auto;
 	align-items: center;
-	max-width: calc(100% - 88px);
 	padding: 4px;
 	gap: 4px;
 }
 .sm-link-nav.is-hidden { display: none; }
-.sm-link-nav > span { padding: 0 6px; }
+.sm-link-nav > span { padding: 0 6px; min-width: 0; overflow-wrap: anywhere; }
 
 .sm-links-panel {
 	outline: none;
@@ -1777,7 +1814,41 @@
 .sm-links-title { font-weight: 600; flex: 1 1 auto; }
 .sm-links-count, .sm-links-section, .sm-links-path { color: var(--text-muted); font-size: 12px; }
 .sm-links-section { padding: 6px 9px 3px; font-weight: 550; }
+.sm-links-detail { font-size: 12px; color: var(--text-normal); }
+.sm-links-help { font-size: var(--font-ui-smaller); color: var(--text-muted); line-height: 1.45; }
+.sm-style-group > .sm-links-help { margin-top: 6px; }
+.sm-link-summary { white-space: pre-line; color: var(--text-muted); }
+.modal-content button.sm-reference-row {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	justify-content: center;
+	height: auto;
+	width: 100%;
+	min-height: 44px;
+	padding: 8px;
+	gap: 2px;
+	border: 0;
+	border-radius: var(--radius-s, 4px);
+	box-shadow: none;
+	background: transparent;
+	color: var(--text-normal);
+	font-size: var(--font-ui-medium);
+	line-height: 1.4;
+	text-align: start;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	cursor: pointer;
+}
+.modal-content button.sm-reference-row:is(:hover, :focus-visible) { background: var(--background-modifier-hover); }
+.sm-reference-row > span:last-child { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.sm-reference-row > span:empty { display: none; }
 .sm-links-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px 6px; }
+/* Short landscape and split panes use one scroll surface, including Close and Add. */
+.sm-links-panel.sm-links-scroll { overflow-y: auto; overscroll-behavior: contain; }
+.sm-links-scroll .sm-links-head { padding-block: 0; }
+.sm-links-scroll .sm-links-body { flex: none; overflow: visible; padding-top: 0; }
+.sm-links-scroll .sm-links-section { padding-block: 0 1px; }
 .sm-links-copy, .sm-links-copy > span { display: block; }
 .sprout-map-container .sm-links-panel .sm-links-target { flex: 1 1 0; min-width: 0; gap: 9px; text-align: start; justify-content: flex-start; }
 .sprout-map-container .sm-links-panel .sm-links-target.is-active { background: color-mix(in srgb, var(--sm-cross-color) 10%, transparent); }
@@ -1788,18 +1859,19 @@
 .sm-is-mobile .sm-links-panel {
 	inset: auto 8px calc(8px + var(--sm-status-clear, 0px)) 8px;
 	width: auto;
-	max-height: min(70%, 480px);
+	max-height: min(70%, 480px, var(--sm-links-sheet-h, 480px));
 	padding-bottom: env(safe-area-inset-bottom);
 	font-size: 15px;
 }
 .sm-is-mobile .sm-link-nav { max-width: calc(100% - 24px); }
-.sm-is-mobile .sm-link-nav button { flex: none; max-width: 100%; }
+.sm-is-mobile .sm-link-nav button { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.sm-is-mobile .sm-link-nav > span { flex: 1 1 auto; }
 .sm-is-mobile :is(.sm-link-nav, .sm-links-panel) button { min-height: 44px; min-width: 44px; }
 @container sprout-map (max-width: 540px) {
 	.sm-links-panel {
 		inset: auto 8px calc(8px + var(--sm-status-clear, 0px)) 8px;
 		width: auto;
-		max-height: min(78%, 440px);
+		max-height: min(78%, 440px, var(--sm-links-sheet-h, 440px));
 	}
 }
 
@@ -2167,14 +2239,31 @@ kbd.sprout-map-kbd {
 }
 
 /* Match Canvas controls on desktop. Keep the icon within thumb reach on touch screens. */
-.sprout-map-container .sm-return-overview {
+.sm-canvas-status {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	clip-path: inset(50%);
+	overflow: hidden;
+	white-space: nowrap;
+}
+
+.sm-map-controls {
 	--icon-size: var(--canvas-controls-icon-size, 16px);
 	--icon-stroke: var(--canvas-controls-icon-stroke, 2px);
 	--sm-control-size: 34px;
-	position: absolute;
-	inset-inline-end: var(--size-4-2, 8px);
-	top: var(--size-4-2, 8px);
-	z-index: 14;
+	position: relative;
+	flex: none;
+	margin-inline-start: auto;
+	margin-inline-end: var(--size-4-2, 8px);
+	margin-block-start: var(--size-4-2, 8px);
+	display: flex;
+	gap: 6px;
+	pointer-events: none;
+}
+
+.sprout-map-container .sm-map-controls > button {
+	pointer-events: auto;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -2193,12 +2282,16 @@ kbd.sprout-map-kbd {
 	transition: opacity 140ms ease-out, color 120ms ease, background-color 120ms ease;
 }
 
-.sm-is-mobile .sm-return-overview {
+.sm-is-mobile .sm-map-controls {
 	--icon-size: 20px;
 	--sm-control-size: 44px;
-	top: auto;
+	position: absolute;
+	margin: 0;
 	inset-inline-end: var(--size-4-4, 16px);
 	bottom: clamp(2px, 100% - 46px, 16px);
+}
+
+.sm-is-mobile .sm-map-controls > button {
 	border-radius: 999px;
 	background: var(--interactive-normal, var(--background-primary));
 	box-shadow: var(--shadow-s, 0 2px 6px rgb(0 0 0 / 8%));
@@ -2206,18 +2299,28 @@ kbd.sprout-map-kbd {
 	font-size: 14px;
 }
 
-.sm-is-mobile .sprout-map-viewport:has(> .sm-delete-notice, > .sprout-map-empty-cta:not(.is-hidden)) .sm-return-overview {
+.sprout-map-container .sm-map-controls .sm-selected-links {
+	gap: 5px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	color: var(--sm-badge-active);
+	background-color: var(--sm-badge-surface);
+}
+
+.sm-is-mobile .sprout-map-viewport:has(> .sm-delete-notice, > .sprout-map-empty-cta:not(.is-hidden)) .sm-map-controls {
 	bottom: clamp(2px, 100% - 46px, 72px);
 }
 
-.sprout-map-container .sm-return-overview[data-overview="hidden"] {
+.sprout-map-container .sm-map-controls .sm-return-overview[data-overview="hidden"] {
+	position: absolute;
+	inset-inline-end: 0;
 	visibility: hidden;
 	pointer-events: none;
 	opacity: 0;
 	transition: opacity 120ms ease-in, visibility 0s linear 120ms;
 }
 
-.sm-return-overview svg {
+.sm-map-controls svg {
 	width: var(--icon-size);
 	height: var(--icon-size);
 	pointer-events: none;
@@ -2242,22 +2345,23 @@ kbd.sprout-map-kbd {
 
 .sprout-map-container .sm-return-overview[data-overview="lost"] { color: var(--text-accent); }
 
-.sprout-map-container:has(> .sprout-map-style-panel) .sm-return-overview,
-.sprout-map-viewport:has(> :is(.sprout-map-inline-editor, .sprout-map-note-popover, .sprout-map-image-popover)) .sm-return-overview {
+.sprout-map-container:has(> :is(.sprout-map-style-panel, .sm-links-panel)) .sm-map-controls,
+.sprout-map-viewport:has(> :is(.sprout-map-inline-editor, .sprout-map-note-popover, .sprout-map-image-popover)) .sm-map-controls,
+.sm-map-actions:has(> .sm-link-nav > [role="status"]) .sm-selected-links {
 	display: none;
 }
 
-.sprout-map-container .sm-return-overview:focus-visible {
+.sprout-map-container .sm-map-controls > button:focus-visible {
 	outline: 2px solid var(--interactive-accent);
 	outline-offset: 2px;
 }
 
 @media (hover: hover) {
-	.sprout-map-container .sm-return-overview:hover { background: var(--background-secondary); color: var(--text-normal); }
+	.sprout-map-container .sm-map-controls > button:hover { background: var(--background-secondary); color: var(--text-normal); }
 	.sm-return-overview:hover svg { transform: scale(1.07); }
 }
 
-.sprout-map-container .sm-return-overview:is(:active, .sm-touch-pressed) {
+.sprout-map-container .sm-map-controls > button:is(:active, .sm-touch-pressed) {
 	background: color-mix(in srgb, var(--interactive-accent) 12%, var(--background-primary));
 	color: var(--text-accent);
 }
@@ -2777,7 +2881,7 @@ kbd.sprout-map-kbd {
 .sm-is-mobile .sprout-map-zoom-chip.sm-tool-wide,
 .sm-is-mobile.sm-short .sprout-map-header :is(.sm-tool-wide, .sm-tool-mid),
 .sm-is-mobile .sprout-map-header.is-searching :is(.sprout-map-toolbar, .sprout-map-focus-banner),
-.sm-is-mobile .sprout-map-header:has(.sprout-map-focus-banner:not(.is-hidden)) .sprout-map-toolbar > :not(:last-child, .sm-locate, .sm-lock) {
+.sm-is-mobile .sprout-map-focus-banner:not(.is-hidden) + .sprout-map-toolbar > .sprout-map-tool-btn:not(:last-child, .sm-locate, .sm-lock) {
 	display: none;
 }
 
@@ -3006,6 +3110,24 @@ kbd.sprout-map-kbd {
 	.sprout-map-container .sprout-map-tool-btn.is-copied .svg-icon {
 		animation: none !important;
 	}
+}
+
+.modal-content .sm-change-preview,
+.modal-content .sm-draft-copy {
+	box-sizing: border-box;
+	display: block;
+	width: 100%;
+	max-height: 36vh;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+	padding: var(--size-4-3, 12px);
+	margin-block: 12px;
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	border-radius: var(--radius-m, 8px);
+	font: var(--font-ui-small) / 1.5 var(--font-interface);
 }
 
 /* Export fallback notice opens the saved file */

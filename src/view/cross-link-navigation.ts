@@ -11,6 +11,7 @@ interface Origin {
 	dy: number;
 	scale: number;
 	opened: Set<string>;
+	tag: string | null;
 }
 
 /** Keep the original topic's offset from the viewport centre across folds and window resizes. */
@@ -19,12 +20,13 @@ export class CrossLinkNavigation {
 	private readonly bar: HTMLElement;
 	source?: string;
 
-	constructor(host: HTMLElement, private viewport: HTMLElement, private back: () => void) {
+	constructor(host: HTMLElement, private viewport: HTMLElement, private back: () => void, private onPickChange?: () => void) {
 		this.bar = host.createDiv({ cls: 'sm-link-nav is-hidden' });
 	}
 
 	start(source: string, search: () => void) {
 		this.source = source;
+		this.onPickChange?.();
 		this.bar.empty();
 		this.bar.removeClass('is-hidden');
 		this.bar.createSpan({ text: t('crossLinkPick'), attr: { role: 'status' } });
@@ -36,14 +38,15 @@ export class CrossLinkNavigation {
 	cancel() {
 		if (!this.source) return;
 		this.source = undefined;
+		this.onPickChange?.();
 		this.refresh();
 		this.viewport.focus({ preventScroll: true });
 	}
 
-	remember(node: NodeLayout, name: string, view: ViewportController, opened: Set<string>) {
+	remember(node: NodeLayout, name: string, view: ViewportController, opened: Set<string>, tag: string | null = null) {
 		const { width, height } = this.viewport.getBoundingClientRect();
 		const center = view.viewportToSvg(width / 2, height / 2);
-		this.stack.push({ id: node.id, name, dx: center.x - node.svgX, dy: center.y - node.svgY, scale: view.scale, opened });
+		this.stack.push({ id: node.id, name, dx: center.x - node.svgX, dy: center.y - node.svgY, scale: view.scale, opened, tag });
 		if (this.stack.length > 40) this.stack.shift();
 		this.refresh();
 	}
@@ -76,8 +79,14 @@ export class CrossLinkNavigation {
 		}
 	}
 
+	forgetTags() {
+		for (const entry of this.stack) entry.tag = null;
+	}
+
 	reset() {
+		const picking = !!this.source;
 		this.source = undefined;
+		if (picking) this.onPickChange?.();
 		this.stack.length = 0;
 		this.refresh();
 	}

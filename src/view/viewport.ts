@@ -31,6 +31,14 @@ export class ViewportController {
 	private animateTimer: number | null = null;
 	private overview = false;
 
+	get isOverview(): boolean {
+		return this.overview;
+	}
+
+	get viewportSize(): Pick<DOMRect, 'width' | 'height'> {
+		return this.size ?? this.viewportEl.getBoundingClientRect();
+	}
+
 	constructor(viewportEl: HTMLElement, stageEl: HTMLElement, onChange: (state: ViewportState) => void) {
 		this.viewportEl = viewportEl;
 		this.stageEl = stageEl;

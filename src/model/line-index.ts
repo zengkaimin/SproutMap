@@ -1,59 +1,51 @@
 import { serializeDoc } from './serialize';
-import { walk } from './tree';
-import type { MapDoc } from './types';
+import type { MapDoc, MapNode } from './types';
+import type { LinkSpan } from './cross-links';
 
-interface TopicStart {
-	id: string;
-	line: number;
-	/** Headings own every line of their section; list items only their indented notes. */
-	section: boolean;
-}
-
-/** Where each topic sits in the note, as the map would write it. Lines are 0-based. */
+/** Track the actual writer of each line. A parent's note can follow a nested child. */
 export interface LineIndex {
 	lines: string[];
-	starts: TopicStart[];
+	owners: ReadonlyMap<number, string>;
 	byId: ReadonlyMap<string, number>;
-	/** First line after the outline. */
-	end: number;
+}
+
+/** One writer pass per committed edit. Split the text only when a line lookup is needed. */
+export function writeRevision(doc: MapDoc) {
+	const owners = new Map<number, string>();
+	const serialized = serializeDoc(doc, owners);
+	let index: LineIndex | undefined;
+	return {
+		doc, serialized,
+		index(): LineIndex {
+			return index ??= { lines: serialized.text.split(doc.eol), owners, byId: serialized.lines };
+		},
+	};
 }
 
 export function buildLineIndex(doc: MapDoc): LineIndex {
-	const { text, lines: byId } = serializeDoc(doc);
-	const lines = text.split(doc.eol);
-	const sections = new Set<string>();
-	walk(doc.root, (n) => {
-		if (n.section) sections.add(n.id);
-	});
-	const starts = [...byId]
-		.map(([id, line]) => ({ id, line, section: sections.has(id) }))
-		.sort((a, b) => a.line - b.line);
-	const end = doc.hasList ? lines.length - doc.afterLines.length : lines.length;
-	return { lines, starts, byId, end };
+	return writeRevision(doc).index();
 }
 
-/**
- * The topic that owns `line`, or null for front matter, prose outside the outline, blank lines
- * between items, or when `lineText` shows the editor and the map disagree about that line.
- */
 export function topicAtLine(index: LineIndex, line: number, lineText?: string): string | null {
-	if (line < 0 || line >= index.end) return null;
 	if (lineText !== undefined && index.lines[line] !== lineText) return null;
-	const { starts } = index;
-	let lo = 0;
-	let hi = starts.length - 1;
-	let found = -1;
-	while (lo <= hi) {
-		const mid = (lo + hi) >> 1;
-		if ((starts[mid]?.line ?? Infinity) <= line) {
-			found = mid;
-			lo = mid + 1;
-		} else {
-			hi = mid - 1;
-		}
+	return index.owners.get(line) ?? null;
+}
+
+/** The writer emits a topic's own prose in note, separator, then tail order.
+ * Children can intervene, so adding a line offset to the title is unreliable. */
+export function referenceLine(index: LineIndex, node: MapNode, span: LinkSpan): number | undefined {
+	const start = index.byId.get(node.id);
+	if (start === undefined || span.where === 'title') return start;
+	const parts = [node.notes, ...(node.separators ?? []), node.section?.tail ?? []];
+	const slot = span.where === 'notes' ? 0 : span.where === 'tail' ? parts.length - 1 : span.where + 1;
+	let skip = 0;
+	for (let i = 0; i <= slot; i++) {
+		const part = parts[i] ?? [];
+		skip += (i === slot ? part.slice(0, span.line) : part).filter(line => line.trim()).length;
 	}
-	const entry = starts[found];
-	if (!entry) return null;
-	if (entry.line === line || entry.section) return entry.id;
-	return /^\s+\S/.test(index.lines[line] ?? '') ? entry.id : null;
+	for (let line = start + 1; line < index.lines.length; line++) {
+		if (index.owners.get(line) !== node.id || !index.lines[line]?.trim()) continue;
+		if (skip-- === 0) return index.lines[line]?.includes(span.raw) ? line : start;
+	}
+	return start;
 }

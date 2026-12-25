@@ -1,6 +1,7 @@
 import { SuggestModal, type App } from 'obsidian';
 import { t } from '../i18n';
 import { displayText } from '../model/inline';
+import { topicPaths } from './topic-paths';
 import { headingLevel } from '../model/sections';
 import { pathTo } from '../model/tree';
 import type { MapDoc, MapNode } from '../model/types';
@@ -32,22 +33,9 @@ export function moveTargets(doc: MapDoc, source: string): Map<string, MapNode> {
 export function chooseDestination(app: App, doc: MapDoc, title: string, targets: Map<string, MapNode>,
 	choose: (id: string) => void, closed?: () => void, placeholder = t('moveDestination')): SuggestModal<string> {
 	const paths = new Map<string, string>();
-	const duplicates = new Map<string, string[]>();
-	function visit(node: MapNode, prefix: string) {
-		const name = node === doc.root && doc.mode === 'file' ? title : displayText(node.text, doc.references) || t('topicPlaceholder');
-		const path = prefix ? `${prefix} › ${name}` : name;
-		if (targets.has(node.id)) {
-			paths.set(node.id, path);
-			const ids = duplicates.get(path) ?? [];
-			ids.push(node.id);
-			duplicates.set(path, ids);
-		}
-		for (const child of node.children) visit(child, path);
-	}
-	visit(doc.root, '');
-	for (const [path, ids] of duplicates) {
-		if (ids.length > 1) ids.forEach((id, i) => paths.set(id, path + ' (' + (i + 1) + ')'));
-	}
+	const labels = topicPaths(doc.root, n => n === doc.root && doc.mode === 'file'
+		? title : displayText(n.text, doc.references) || t('topicPlaceholder'));
+	for (const [id, label] of labels) if (targets.has(id)) paths.set(id, label.full);
 	class Destinations extends SuggestModal<string> {
 		getSuggestions(query: string): string[] {
 			const term = query.trim().toLowerCase();

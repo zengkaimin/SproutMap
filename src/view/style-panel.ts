@@ -1,4 +1,5 @@
 import { setIcon } from 'obsidian';
+import { cyclePanelFocus, revealPanelRow } from './panel-focus';
 import { I18nKey, t } from '../i18n';
 import {
 	ALL_BRANCH_SHAPES,
@@ -47,6 +48,7 @@ interface Choice<T extends string> {
 export class StylePanel {
 	private wrapEl: HTMLDivElement | null = null;
 	private bodyEl: HTMLDivElement | null = null;
+	private resize?: ResizeObserver;
 	private resetBtn: HTMLButtonElement | null = null;
 	private returnFocusEl: HTMLElement | null = null;
 	private tab: Tab = 'style';
@@ -58,6 +60,18 @@ export class StylePanel {
 		if (this.wrapEl?.contains(target) || this.returnFocusEl?.contains(target)) return;
 		this.close(false);
 	};
+
+	private readonly updateScrollHint = () => {
+		const body = this.bodyEl;
+		if (body) body.toggleClass('has-more', body.scrollHeight - body.clientHeight - body.scrollTop > 1);
+	};
+
+	private revealFocus(): void {
+		const body = this.bodyEl;
+		const active = body?.ownerDocument.activeElement;
+		const row = active?.closest<HTMLElement>('.sm-style-group');
+		if (body && row && active?.instanceOf(HTMLElement) && body.contains(row)) revealPanelRow(body, active, row);
+	}
 
 	constructor(private hostEl: HTMLElement, private options: StylePanelOptions) {}
 
@@ -104,6 +118,13 @@ export class StylePanel {
 
 		this.bodyEl = wrap.createDiv({ cls: 'sm-style-body', attr: { role: 'tabpanel' } });
 
+		this.bodyEl.addEventListener('scroll', this.updateScrollHint, { passive: true });
+		this.bodyEl.addEventListener('focusin', () => this.revealFocus());
+		this.resize = new ResizeObserver(() => {
+			this.revealFocus();
+			this.updateScrollHint();
+		});
+
 		const foot = wrap.createDiv({ cls: 'sm-style-foot' });
 		foot.createSpan({ cls: 'sm-style-scope', text: t('panelScope') });
 		this.resetBtn = foot.createEl('button', { cls: 'sm-style-reset', text: t('panelReset'), attr: { type: 'button' } });
@@ -121,24 +142,32 @@ export class StylePanel {
 	close(restoreFocus: boolean): void {
 		if (!this.wrapEl) return;
 		this.hostEl.ownerDocument.removeEventListener('pointerdown', this.onOutside, true);
+		this.resize?.disconnect();
+		this.resize = undefined;
 		this.wrapEl.remove();
 		this.wrapEl = null;
 		this.bodyEl = null;
 		this.resetBtn = null;
-		if (restoreFocus) this.returnFocusEl?.focus({ preventScroll: true });
+		// On phones the toolbar is hidden until onToggle restores it.
 		this.options.onToggle(false);
+		if (restoreFocus) this.returnFocusEl?.focus({ preventScroll: true });
 	}
 
 	/** Redraws the controls after the style changed, keeping keyboard focus on the same control. */
 	refresh(): void {
 		if (!this.bodyEl) return;
 		const active = this.bodyEl.ownerDocument.activeElement;
-		const key = active instanceof HTMLElement && this.bodyEl.contains(active) ? active.dataset.key : undefined;
+		const key = active && this.bodyEl.contains(active) ? active.getAttribute('data-key') : null;
 		this.renderBody();
-		if (key) this.bodyEl.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+		if (key) {
+			const target = this.bodyEl.querySelector<HTMLButtonElement>(`[data-key="${CSS.escape(key)}"]`);
+			const next = target?.disabled ? target.parentElement?.querySelector<HTMLButtonElement>('button:enabled') : target;
+			(next ?? this.wrapEl?.querySelector<HTMLElement>('.sm-style-tab.is-active'))?.focus({ preventScroll: true });
+		}
 	}
 
 	private showTab(tab: Tab, focusTab: boolean): void {
+		if (this.bodyEl && this.tab !== tab) this.bodyEl.scrollTop = 0;
 		this.tab = tab;
 		this.wrapEl?.querySelectorAll<HTMLButtonElement>('.sm-style-tab').forEach((btn) => {
 			const selected = btn.dataset.tab === tab;
@@ -160,6 +189,10 @@ export class StylePanel {
 		else if (this.tab === 'layout') this.renderLayoutTab(body, style);
 		else this.renderThemeTab(body, style);
 		if (this.resetBtn) this.resetBtn.disabled = !this.options.hasOwnStyle();
+		this.resize?.disconnect();
+		this.resize?.observe(body);
+		for (const row of Array.from(body.children)) this.resize?.observe(row);
+		this.updateScrollHint();
 	}
 
 	private renderStyleTab(body: HTMLElement, style: MapStyle): void {
@@ -176,8 +209,13 @@ export class StylePanel {
 			})), 'sm-style-tiles');
 		this.choices(body, 'panelSpacing', 'spacing', style.spacing,
 			ALL_SPACINGS.map((value) => ({ value, label: t(SPACING_LABEL_KEYS[value]) })));
-		this.choices(body, 'crossLinks', 'crossLinks', style.crossLinks,
+		const links = this.choices(body, 'crossLinks', 'crossLinks', style.crossLinks,
 			CROSS_LINK_MODES.map(value => ({ value, label: t(CROSS_LINK_LABELS[value]) })));
+		if (style.crossLinks === 'smart') {
+			const id = `sm-style-${this.uid}-smart`;
+			links.createDiv({ cls: 'sm-links-help', text: t('crossLinkDesc'), attr: { id } });
+			links.querySelector('[aria-checked="true"]')?.setAttribute('aria-describedby', id);
+		}
 		const ownBranches = style.layout === 'compact' || style.layout === 'radial';
 		this.choices(body, 'panelBranchType', 'branchShape', style.branchShape,
 			ALL_BRANCH_SHAPES.map((value) => ({ value, label: t(BRANCH_SHAPE_LABEL_KEYS[value]) })), '', ownBranches);
@@ -216,7 +254,7 @@ export class StylePanel {
 		choices: Choice<T>[],
 		extraCls = '',
 		disabled = false,
-	): void {
+	): HTMLElement {
 		const group = this.group(body, label);
 		const row = group.createDiv({
 			cls: `sm-style-seg ${extraCls}`.trim(),
@@ -236,6 +274,7 @@ export class StylePanel {
 			}
 			btn.createSpan({ cls: 'sm-style-text', text: choice.label });
 		}
+		return group;
 	}
 
 	private radio(parent: HTMLElement, key: string, value: string, checked: boolean, onPick: () => void): HTMLButtonElement {
@@ -287,6 +326,7 @@ export class StylePanel {
 	private onKeyDown(evt: KeyboardEvent): void {
 		// Keys typed here must not reach the map, which treats letters as "edit topic".
 		evt.stopPropagation();
+		if (this.wrapEl) cyclePanelFocus(this.wrapEl, evt);
 		if (evt.key === 'Escape') {
 			evt.preventDefault();
 			this.close(true);

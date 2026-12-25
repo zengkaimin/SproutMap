@@ -19,6 +19,7 @@ export interface NotePopoverOptions {
 	title: string;
 	notes: string[];
 	preserveSpacing?: boolean;
+	tail?: boolean;
 	readOnly?: boolean;
 	anchor: NoteAnchor;
 	/** Space at the bottom of the host covered by other chrome (e.g. the status bar). */
@@ -51,6 +52,18 @@ export class NotePopover {
 
 	get activeNodeId(): string | null {
 		return this.session?.nodeId ?? null;
+	}
+
+	get editingTail(): boolean {
+		return !!this.session?.tail;
+	}
+
+	get draftText(): string | undefined {
+		return this.textareaEl?.value;
+	}
+
+	retarget(nodeId: string): void {
+		if (this.session) this.session.nodeId = nodeId;
 	}
 
 	isComposing(): boolean {
@@ -216,8 +229,8 @@ export class NotePopover {
 			session.preserveSpacing && raw ? raw.split('\n') : normalizeNoteLines(raw);
 		this.finished = true;
 		this.close(false);
-		session.onSave(session.nodeId, lines);
 		session.onClose();
+		session.onSave(session.nodeId, lines);
 	}
 
 	cancelAndClose(): void {

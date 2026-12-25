@@ -20,8 +20,17 @@ test('every note line maps to the topic that owns it', () => {
 		'One', 'One', // a list item owns its indented note
 		'Two #tag',
 		'Two.a [[Link|Alias]]',
-		null, null, null, // prose after the outline
+		null, 'Title', null, // nonblank section tail belongs to the heading
 	]);
+});
+
+test('a parent continuation after a child and an inter-list link keep their real owner', () => {
+	const doc = parseDoc('# Map\n- Parent\n  - Child\n  [[#^dest]]\n\nInfo\n\n- Dest ^dest');
+	const index = buildLineIndex(doc);
+	assert.equal(textOf(doc, topicAtLine(index, 3)), 'Parent');
+	assert.equal(textOf(doc, topicAtLine(index, 5)), 'Map');
+	assert.equal(topicAtLine(index, 4), null);
+	assert.equal(topicAtLine(index, 3, 'changed'), null);
 });
 
 test('topic lines round-trip through byId', () => {

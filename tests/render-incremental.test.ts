@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDoc } from '../src/model/parse';
 import { countDescendants, descendantTaskStats, indexSubtrees, walk } from '../src/model/tree';
-import { literalReplacement, patchPlainLabel } from '../src/render/node-cache';
+import { hasQuotedLabel, literalReplacement, patchPlainLabel } from '../src/render/node-cache';
 import { LabelWidths } from '../src/render/label-widths';
 import { animateLayout, layoutDelta } from '../src/render/layout-motion';
 import type { RenderedMap } from '../src/render/pele-renderer';
@@ -15,6 +15,16 @@ test('subtree index includes hidden descendants but excludes self and cancelled 
 		assert.deepEqual(stats.get(node.id), { count: countDescendants(node), ...descendantTaskStats(node) });
 	});
 	assert.deepEqual(stats.get(root.id), { count: 4, total: 3, done: 1 });
+});
+
+test('regular note dots may be reused but quoted summaries and section tails must be redrawn', () => {
+	const node = parseDoc('- A\n  > old text\n- B').root.children[0]!;
+	assert.equal(hasQuotedLabel(node), true);
+	node.notes = [' [[#^other|custom caption]]'];
+	assert.equal(hasQuotedLabel(node), false);
+	const heading = parseDoc('# Head\n- A\n\n> [!warning] old\n> text').root;
+	assert.ok(heading.section?.tail.length);
+	assert.equal(hasQuotedLabel(heading), true);
 });
 
 test('only a complete literal or the final visible run following a tag can be patched', () => {

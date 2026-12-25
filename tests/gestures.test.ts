@@ -39,6 +39,33 @@ test('map touches stay local while text editing, scrolling tags and tapping butt
 	}
 });
 
+test('opening a sheet on pointerup consumes only the matching compatibility click', () => {
+	const content = new EventTarget() as HTMLElement;
+	const owner = { registerDomEvent: (el: EventTarget, type: string, cb: EventListener, options: AddEventListenerOptions) =>
+		el.addEventListener(type, cb, options) } as unknown as Component;
+	const handled = registerMapGestures(owner, content, content);
+	const release = (type = 'pointerup') => handled({ ...point(2, 180), type, pointerType: 'touch', timeStamp: performance.now() } as PointerEvent);
+	const click = (values = {}) => {
+		const evt = Object.assign(new Event('click', { cancelable: true }), { detail: 1, clientX: 181, clientY: 100 }, values);
+		return content.dispatchEvent(evt);
+	};
+	release();
+	assert.equal(click({ detail: 0 }), true, 'keyboard or programmatic clicks');
+	assert.equal(click({ pointerType: 'touch' }), false);
+	assert.equal(click(), true, 'one-shot');
+	release();
+	assert.equal(click(), false, 'plain compatibility mouse event');
+	release();
+	content.dispatchEvent(new Event('pointerdown'));
+	assert.equal(click({ pointerType: 'touch' }), true, 'new tap on the revealed row');
+	release();
+	assert.equal(click({ pointerType: 'mouse' }), true);
+	release();
+	assert.equal(click({ clientY: 140 }), true);
+	release('pointercancel');
+	assert.equal(click(), true);
+});
+
 test('overview recovers from pan and zoom on either axis without reacting to touch jitter', () => {
 	const v = controller();
 	v.fit(520, 400);

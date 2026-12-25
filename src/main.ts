@@ -2,6 +2,7 @@ import { MarkdownView, Notice, Platform, Plugin, TFile, WorkspaceLeaf } from 'ob
 import { registerCommands, toggleActiveLeafMindMap } from './commands';
 import { t } from './i18n';
 import { moveNotePreferences, setNoteAccess } from './map-access';
+import { moveReadingPositions } from './view/reading-position';
 import { hasOwnStyle, loadSettingsData, setNoteStyle, styleFor } from './map-style';
 import { MapStyle, SproutMapSettingTab, SproutMapSettings } from './settings';
 import { ICONS, registerSproutIcons } from './ui/icons';
@@ -95,12 +96,14 @@ export default class SproutMapPlugin extends Plugin {
 
 		this.registerEvent(
 			this.app.vault.on('rename', (file, oldPath) => {
+				moveReadingPositions(this.app, oldPath, file.path);
 				if (moveNotePreferences(this.settings, oldPath, file.path)) void this.saveSettings();
 			}),
 		);
 
 		this.registerEvent(
 			this.app.vault.on('delete', (file) => {
+				moveReadingPositions(this.app, file.path);
 				if (moveNotePreferences(this.settings, file.path)) void this.saveSettings();
 			}),
 		);

@@ -25,12 +25,17 @@ const obsidianStubPlugin = {
 				export function setIcon() {}
 				export function addIcon(id, svg) { __registeredIcons.set(id, svg); }
 				function makeStubEl(tag = 'div', opts = {}) {
+					const events = new Map();
 					return {
 						tag,
 						cls: opts.cls ?? '',
 						text: opts.text ?? '',
 						children: [],
 						setText(t) { this.text = t; },
+						isConnected: true,
+						focus() {}, select() {},
+						addEventListener(name, fn) { events.set(name, fn); },
+						click() { events.get('click')?.(); },
 						addClass(...c) { this.cls = [this.cls, ...c].filter(Boolean).join(' '); },
 						empty() { this.children = []; },
 						createDiv(o = {}) { const c = makeStubEl('div', o); this.children.push(c); return c; },
@@ -88,7 +93,7 @@ const obsidianStubPlugin = {
 						this.titleEl = makeStubEl('div');
 						this.contentEl = makeStubEl('div');
 					}
-					open() { if (typeof this.onOpen === 'function') this.onOpen(); }
+					open() { if (typeof this.onOpen === 'function') this.onOpen(); this.app?.onModalOpen?.(this); }
 					close() { if (typeof this.onClose === 'function') this.onClose(); }
 				}
 			`,

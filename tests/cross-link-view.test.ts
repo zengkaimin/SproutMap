@@ -76,7 +76,7 @@ function linkView() {
 	]);
 	const saved: string[] = [];
 	const view = Object.assign(Object.create(SproutMapView.prototype), {
-		doc, selectedId: from.id, linkNav: nav, viewportEl: ui, viewport, rendered: { nodes },
+		doc, revision: 0, accessVersion: 0, selectedId: from.id, linkNav: nav, viewportEl: ui, viewport, rendered: { nodes },
 		undoStack: [], redoStack: [], collapsedIds: new Set<string>(), plugin: { getStyleForFile: () => ({ fontSize: 15 }) },
 		requestSave() { saved.push(view.data); }, updateHistoryUi() {}, renderMap() {}, redrawAt() {}, revealNode() {},
 		selectNode(id: string) { view.selectedId = id; },

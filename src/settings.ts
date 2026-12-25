@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from 'obsidian';
+import { App, PluginSettingTab, Setting, type SettingDefinitionItem } from 'obsidian';
 import { I18nKey, t } from './i18n';
 import type { NoteAccess } from './map-access';
 import type SproutMapPlugin from './main';
@@ -126,6 +126,17 @@ export const DEFAULT_SETTINGS: SproutMapSettings = {
 	noteStyles: {},
 };
 
+type SettingsRow = {
+	name: string;
+	desc: string;
+	aliases?: string[];
+	render: (setting: Setting) => void;
+};
+
+function group(heading: I18nKey, ...items: SettingsRow[]) {
+	return { type: 'group' as const, heading: t(heading), items };
+}
+
 export class SproutMapSettingTab extends PluginSettingTab {
 	plugin: SproutMapPlugin;
 
@@ -140,93 +151,86 @@ export class SproutMapSettingTab extends PluginSettingTab {
 		await this.plugin.saveSettings();
 	}
 
-	private choice<T extends string>(
-		name: I18nKey,
-		desc: I18nKey,
-		values: readonly T[],
-		labels: Record<T, I18nKey>,
-		current: T,
-		onChange: (value: T) => Promise<void>,
-	): void {
-		new Setting(this.containerEl)
-			.setName(t(name))
-			.setDesc(t(desc))
-			.addDropdown((dropdown) => {
-				for (const value of values) dropdown.addOption(value, t(labels[value]));
-				dropdown.setValue(current).onChange((value) => onChange(value as T));
-			});
+	/** Share the control callbacks, including the lock guard, with pre-1.13 hosts. */
+	private groups() {
+		const s = this.plugin.settings;
+		const row = (name: I18nKey, desc: I18nKey, render: SettingsRow['render']): SettingsRow =>
+			({ name: t(name), desc: t(desc), render });
+		const choice = <K extends keyof Omit<MapStyle, 'layout' | 'fontSize' | 'maxNodeWidth'> | 'defaultLayout'>(
+			key: K, name: I18nKey, desc: I18nKey, values: readonly SproutMapSettings[K][],
+			labels: Record<SproutMapSettings[K], I18nKey>,
+		): SettingsRow => ({
+			...row(name, desc, setting => {
+				setting.addDropdown(dropdown => {
+					for (const value of values) dropdown.addOption(value, t(labels[value]));
+					dropdown.setValue(s[key]).onChange(value => this.change({ [key]: value }));
+				});
+			}),
+			aliases: values.map(value => t(labels[value])),
+		});
+		const slider = (key: 'fontSize' | 'maxNodeWidth', name: I18nKey, desc: I18nKey,
+			range: { min: number; max: number; step: number }) => row(name, desc, setting => {
+			// Older hosts do not display the numeric value beside the slider.
+			const valueEl = 'update' in PluginSettingTab.prototype ? undefined : setting.controlEl?.createSpan({ text: String(s[key]) });
+			setting.addSlider(control => control.setLimits(range.min, range.max, range.step)
+				.setValue(s[key]).onChange(value => {
+					valueEl?.setText(String(value));
+					return this.change({ [key]: value });
+				}));
+		});
+		const lock = (key: 'readOnlyMobile' | 'readOnlyDesktop') => row(key, 'readOnlyDefaultDesc', setting => {
+			setting.addToggle(toggle => toggle.setValue(s[key]).onChange(async value => {
+				// Some hosts send a second change when setValue restores a blocked toggle.
+				if (value === s[key]) return;
+				if (value && !this.plugin.canLockDefault(key === 'readOnlyMobile')) {
+					toggle.setValue(s[key]);
+					return;
+				}
+				await this.change({ [key]: value });
+			}));
+		});
+
+		return [
+			group('setLayoutHeading',
+				choice('defaultLayout', 'setLayoutName', 'setLayoutDesc', ALL_LAYOUTS, LAYOUT_LABEL_KEYS),
+				choice('spacing', 'setSpacingName', 'setSpacingDesc', ALL_SPACINGS, SPACING_LABEL_KEYS),
+				choice('crossLinks', 'crossLinks', 'crossLinkDesc', CROSS_LINK_MODES, CROSS_LINK_LABELS),
+				choice('branchShape', 'setBranchShapeName', 'setBranchShapeDesc', ALL_BRANCH_SHAPES, BRANCH_SHAPE_LABEL_KEYS),
+				choice('branchStyle', 'setBranchStyleName', 'setBranchStyleDesc', ALL_BRANCH_STYLES, BRANCH_STYLE_LABEL_KEYS)),
+			group('setStyleHeading',
+				choice('nodeStyle', 'setStyleName', 'setStyleDesc', ALL_NODE_STYLES, NODE_STYLE_LABEL_KEYS),
+				slider('fontSize', 'setFontSizeName', 'setFontSizeDesc', FONT_SIZE_RANGE),
+				slider('maxNodeWidth', 'setMaxWidthName', 'setMaxWidthDesc', MAX_WIDTH_RANGE)),
+			group('setThemeHeading',
+				choice('palette', 'setPaletteName', 'setPaletteDesc', ALL_PALETTES, PALETTE_LABEL_KEYS)),
+			group('setCanvasHeading',
+				lock('readOnlyMobile'), lock('readOnlyDesktop'),
+				row('setHintsName', 'setHintsDesc', setting => {
+					setting.addToggle(toggle => toggle.setValue(s.showShortcutHints)
+						.onChange(showShortcutHints => this.change({ showShortcutHints })));
+				})),
+			group('setSupportHeading', row('setSupportName', 'setSupportDesc', setting => {
+				const openExternal = (url: string) => window.open(url, '_blank', 'noopener');
+				setting.addButton(button => button.setButtonText(t('setSupportCoffee'))
+					.onClick(() => openExternal(SUPPORT_LINKS.coffee)))
+					.addButton(button => button.setButtonText(t('setSupportIssues'))
+						.onClick(() => openExternal(SUPPORT_LINKS.issues)));
+			})),
+		];
 	}
 
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		return [{ name: '', desc: t('setDefaultsIntro'), searchable: false }, ...this.groups()];
+	}
+
+	/** Fallback for older Obsidian releases without setting definitions. */
 	display(): void {
 		const { containerEl } = this;
-		const s = this.plugin.settings;
 		containerEl.empty();
 		containerEl.createEl('p', { cls: 'setting-item-description', text: t('setDefaultsIntro') });
-
-		new Setting(containerEl).setName(t('setLayoutHeading')).setHeading();
-		this.choice('setLayoutName', 'setLayoutDesc', ALL_LAYOUTS, LAYOUT_LABEL_KEYS, s.defaultLayout,
-			(defaultLayout) => this.change({ defaultLayout }));
-		this.choice('setSpacingName', 'setSpacingDesc', ALL_SPACINGS, SPACING_LABEL_KEYS, s.spacing,
-			(spacing) => this.change({ spacing }));
-		this.choice('crossLinks', 'crossLinkDesc', CROSS_LINK_MODES, CROSS_LINK_LABELS, s.crossLinks,
-			(crossLinks) => this.change({ crossLinks }));
-		this.choice('setBranchShapeName', 'setBranchShapeDesc', ALL_BRANCH_SHAPES, BRANCH_SHAPE_LABEL_KEYS, s.branchShape,
-			(branchShape) => this.change({ branchShape }));
-		this.choice('setBranchStyleName', 'setBranchStyleDesc', ALL_BRANCH_STYLES, BRANCH_STYLE_LABEL_KEYS, s.branchStyle,
-			(branchStyle) => this.change({ branchStyle }));
-
-		new Setting(containerEl).setName(t('setStyleHeading')).setHeading();
-		this.choice('setStyleName', 'setStyleDesc', ALL_NODE_STYLES, NODE_STYLE_LABEL_KEYS, s.nodeStyle,
-			(nodeStyle) => this.change({ nodeStyle }));
-		new Setting(containerEl)
-			.setName(t('setFontSizeName'))
-			.setDesc(t('setFontSizeDesc'))
-			.addSlider((slider) =>
-				slider
-					.setLimits(FONT_SIZE_RANGE.min, FONT_SIZE_RANGE.max, FONT_SIZE_RANGE.step)
-					.setValue(s.fontSize)
-					.setDynamicTooltip()
-					.onChange((fontSize) => this.change({ fontSize })),
-			);
-		new Setting(containerEl)
-			.setName(t('setMaxWidthName'))
-			.setDesc(t('setMaxWidthDesc'))
-			.addSlider((slider) =>
-				slider
-					.setLimits(MAX_WIDTH_RANGE.min, MAX_WIDTH_RANGE.max, MAX_WIDTH_RANGE.step)
-					.setValue(s.maxNodeWidth)
-					.setDynamicTooltip()
-					.onChange((maxNodeWidth) => this.change({ maxNodeWidth })),
-			);
-
-		new Setting(containerEl).setName(t('setThemeHeading')).setHeading();
-		this.choice('setPaletteName', 'setPaletteDesc', ALL_PALETTES, PALETTE_LABEL_KEYS, s.palette,
-			(palette) => this.change({ palette }));
-
-		new Setting(containerEl).setName(t('setCanvasHeading')).setHeading();
-		for (const key of ['readOnlyMobile', 'readOnlyDesktop'] as const) {
-			new Setting(containerEl).setName(t(key)).setDesc(t('readOnlyDefaultDesc'))
-				.addToggle(toggle => toggle.setValue(s[key]).onChange(async value => {
-					if (value && !this.plugin.canLockDefault(key === 'readOnlyMobile')) {
-						toggle.setValue(s[key]);
-						return;
-					}
-					await this.change({ [key]: value });
-				}));
+		for (const { heading, items } of this.groups()) {
+			new Setting(containerEl).setName(heading).setHeading();
+			for (const item of items) item.render(new Setting(containerEl).setName(item.name).setDesc(item.desc));
 		}
-		new Setting(containerEl)
-			.setName(t('setHintsName'))
-			.setDesc(t('setHintsDesc'))
-			.addToggle((toggle) =>
-				toggle.setValue(s.showShortcutHints).onChange((showShortcutHints) => this.change({ showShortcutHints })),
-			);
-
-		new Setting(containerEl).setName(t('setSupportHeading')).setHeading();
-		const openExternal = (url: string) => window.open(url, '_blank', 'noopener');
-		new Setting(containerEl).setName(t('setSupportName')).setDesc(t('setSupportDesc'))
-			.addButton(button => button.setButtonText(t('setSupportCoffee'))
-				.onClick(() => openExternal(SUPPORT_LINKS.coffee)))
-			.addButton(button => button.setButtonText(t('setSupportIssues'))
-				.onClick(() => openExternal(SUPPORT_LINKS.issues)));
 	}
 }

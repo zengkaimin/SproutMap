@@ -81,7 +81,7 @@ export class CrossLinkLayer {
 		if (mode === 'all') for (const edge of this.edges) edge.el = this.draw(this.group, edge);
 	}
 
-	get hasVisibleLinks(): boolean { return this.edges.length > 0; }
+	get visibleCount(): number { return this.edges.length; }
 
 	private draw(group: SVGGElement, edge: Edge) {
 		edge.d ??= this.router.path(edge.a, edge.b, edge.lane);
@@ -122,6 +122,8 @@ export class CrossLinkLayer {
 		this.group.classList.toggle('has-active', this.active.length > 0);
 		for (const edge of this.active) {
 			if (this.mode === 'smart') edge.el = this.draw(this.group, edge);
+			// Lift the inspected path and its hit area together above shared outline lanes.
+			else if (only && edge.el && edge.hit) this.group.append(edge.hit, edge.el);
 			edge.el?.classList.add('is-active');
 			edge.a.el.classList.add('sm-cross-related');
 			edge.b.el.classList.add('sm-cross-related');

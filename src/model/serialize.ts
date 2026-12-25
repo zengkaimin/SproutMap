@@ -32,12 +32,24 @@ function listMarkers(nodes: MapNode[]): string[] {
 	return markers;
 }
 
-function writeContents(parent: MapNode, indent: string, out: string[], lineOf?: Map<string, number>): void {
+interface Positions {
+	starts: Map<string, number>;
+	owners?: Map<number, string>;
+}
+
+function writeProse(parent: MapNode, lines: readonly string[], out: string[], positions?: Positions): void {
+	if (positions?.owners && headingLevel(parent)) {
+		lines.forEach((line, i) => { if (line.trim()) positions.owners!.set(out.length + i, parent.id); });
+	}
+	out.push(...lines);
+}
+
+function writeContents(parent: MapNode, indent: string, out: string[], lineOf?: Positions): void {
 	const separators = parent.separators ?? [];
 	const section = parent.section;
 	let cursor = 0;
 	for (let block = 0; block <= separators.length; block++) {
-		if (block) out.push(...(separators[block - 1] ?? []));
+		if (block) writeProse(parent, separators[block - 1] ?? [], out, lineOf);
 		const start = cursor;
 		while (cursor < parent.children.length) {
 			const node = parent.children[cursor]!;
@@ -48,12 +60,12 @@ function writeContents(parent: MapNode, indent: string, out: string[], lineOf?: 
 		const unit = list.find(n => n.sourceItem?.depth === 0)?.sourceItem?.indent ?? section?.indent ?? indent;
 		writeList(list, unit, out, lineOf);
 	}
-	if (section) out.push(...section.tail);
+	if (section) writeProse(parent, section.tail, out, lineOf);
 	writeList(parent.children.slice(cursor), indent, out, lineOf);
 }
 
 /** Writes nodes as a Markdown list. */
-export function writeList(nodes: MapNode[], indent: string, out: string[], lineOf?: Map<string, number>, depth = 0, afterItem?: (count: number) => void, fallback = '', shift = ''): void {
+export function writeList(nodes: MapNode[], indent: string, out: string[], lineOf?: Positions, depth = 0, afterItem?: (count: number) => void, fallback = '', shift = ''): void {
 	const sameLevel = (item: MapNode) => item.sourceItem?.depth === depth && item.sourceItem.indent === indent;
 	const siblingPad = nodes.find(sameLevel)?.sourceItem?.ws;
 	const localPad = siblingPad !== undefined ? siblingPad + shift : fallback;
@@ -64,11 +76,13 @@ export function writeList(nodes: MapNode[], indent: string, out: string[], lineO
 		const marker = markers[index] ?? node.marker;
 		const taskGap = node.taskGap || (node.text || node.taskGap === undefined ? ' ' : '');
 		const task = node.task !== null ? `[${node.task}]${taskGap}` : '';
-		lineOf?.set(node.id, out.length);
+		lineOf?.starts.set(node.id, out.length);
+		lineOf?.owners?.set(out.length, node.id);
 		if (headingLevel(node)) {
 			const section = node.section;
 			const gap = section?.gap || (task || node.text ? ' ' : '');
 			out.push(`${section?.prefix ?? ''}${marker}${gap}${task}${node.text}${section?.suffix ?? ''}`);
+			if (lineOf?.owners) node.notes.forEach((_, i) => lineOf.owners!.set(out.length + i, node.id));
 			out.push(...node.notes);
 			if (node.children.some(c => !headingLevel(c)) && node.notes[node.notes.length - 1]?.trim() && !section?.hadList) out.push('');
 			writeContents(node, indent, out, lineOf);
@@ -94,6 +108,7 @@ export function writeList(nodes: MapNode[], indent: string, out: string[], lineO
 				const position = Math.min(raw?.positions[cursor] ?? raw?.positions[raw.positions.length - 1] ?? 0, node.children.length);
 				if (position > count) break;
 				const note = node.notes[cursor] ?? '';
+				if (lineOf?.owners && note.trim()) lineOf.owners.set(out.length, node.id);
 				out.push(local && !childShift && raw.notes[cursor] === note ? raw.lines[cursor] ?? '' : note === '' ? '' : notePad + note);
 				cursor++;
 			}
@@ -109,10 +124,10 @@ export function topLevelItems(doc: MapDoc): MapNode[] {
 }
 
 /** Serializes the whole document, keeping non-list content untouched. */
-export function serializeDoc(doc: MapDoc): Serialized {
+export function serializeDoc(doc: MapDoc, owners?: Map<number, string>): Serialized {
 	const items = topLevelItems(doc);
 	const block: string[] = [];
-	const local = new Map<string, number>();
+	const local: Positions = { starts: new Map(), owners: owners ? new Map() : undefined };
 	if (doc.mode === 'file') writeContents(doc.root, doc.indent, block, local);
 	else writeList(items, doc.indent, block, local);
 
@@ -127,6 +142,7 @@ export function serializeDoc(doc: MapDoc): Serialized {
 	}
 
 	const lines = new Map<string, number>();
-	for (const [id, n] of local) lines.set(id, before.length + n);
+	for (const [id, n] of local.starts) lines.set(id, before.length + n);
+	if (owners && local.owners) for (const [n, id] of local.owners) owners.set(before.length + n, id);
 	return { text: [...before, ...block, ...after].join(doc.eol), lines };
 }

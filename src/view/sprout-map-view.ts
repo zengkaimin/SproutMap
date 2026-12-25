@@ -1,16 +1,17 @@
 import { ButtonComponent, Keymap, MarkdownView, Menu, Notice, Platform, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon } from 'obsidian';
 import { t, tCount } from '../i18n';
 import { blockId, CrossLinks, editableTitle } from '../model/cross-links';
-import { addCrossLink, branchForClipboard, preserveBlockId, refreshHeadingLinks, remapPastedBlocks, removeCrossLink } from '../model/cross-link-edits';
+import { addCrossLink, branchForClipboard, preserveBlockId, refreshReferenceLabels, refreshHeadingLinks, remapPastedBlocks, removeCrossLink } from '../model/cross-link-edits';
 import { headingSuffix } from '../model/sections';
 import { displayText, topicInline, topicImage, type NodeImage, linkAt } from '../model/inline';
-import { buildLineIndex, topicAtLine, type LineIndex } from '../model/line-index';
+import { writeRevision, topicAtLine, type LineIndex } from '../model/line-index';
 import { linkDefinitions, parseDoc, parseOutline } from '../model/parse';
 import { idRemapper } from '../model/remap';
 import { findTopics } from '../model/search';
-import { serializeDoc, writeList } from '../model/serialize';
+import { writeList } from '../model/serialize';
 import { cloneTree, collectMapTags, indexSubtrees, taskState, findNode, pathTo, parentOf, countDescendants, walk } from '../model/tree';
-import { MapDoc, MapNode, RootMode } from '../model/types';
+import { MapDoc, MapNode } from '../model/types';
+import { matchEditingTopic, needsNewRoot, parseRevision } from '../model/edit-revision';
 import { buildStandaloneSvg, copyPngBlobToClipboard, mapToPng, PngSizeError } from '../render/export';
 import { CrossLinkLayer } from '../render/cross-link-layer';
 import { needsMapRender } from '../map-style';
@@ -30,6 +31,8 @@ import { formatKeys, isAppleKeyboard, withKeys } from '../ui/keys';
 import { openShortcutsModal } from '../ui/shortcuts-modal';
 import { hasLinkedEditor, showLinkedLine } from './editor-link';
 import { TopicEditorOverlay, type EditAction } from './editor-overlay';
+import { recoverDraft, reviewChange } from './change-dialog';
+import { closedBlocks, planNote, preservesOutline, safeTitleChange, stableTitle } from '../model/markdown-edits';
 import { ImagePreviewPopover } from './image-preview';
 import { topicPreviews } from '../model/previews';
 import { BlockPreviewModal } from './block-preview-modal';
@@ -53,14 +56,16 @@ import { MobileActions, type MobileAction } from './mobile-actions';
 import { StylePanel } from './style-panel';
 import { BranchDrag, chooseDestination, moveTargets } from './branch-move';
 import { CrossLinkPanel } from './cross-link-panel';
+import { reviewBranchRemoval, reviewUnlink } from './link-review';
+import { linkStatus, openLinkOverview } from './link-overview';
 import { CrossLinkNavigation } from './cross-link-navigation';
-import { ViewportController, type OverviewState } from './viewport';
+import { ViewportController } from './viewport';
+import { MapControls } from './map-controls';
+import { rememberOutline, resumeOutline } from './reading-position';
 
 export const SPROUT_VIEW_TYPE = 'sprout-map-view';
 
-interface Snapshot {
-	root: MapNode;
-	mode: RootMode;
+interface Snapshot extends MapDoc {
 	selectedId: string | null;
 }
 
@@ -96,6 +101,7 @@ export class SproutMapView extends TextFileView {
 	private locked = false;
 	private lockBtn?: ButtonComponent;
 	private accessVersion = 0;
+	private revision = 0;
 	private cancelPress?: () => void;
 	private focusOrigin?: { x: number; y: number; scale: number };
 	private destination?: ReturnType<typeof chooseDestination>;
@@ -104,12 +110,14 @@ export class SproutMapView extends TextFileView {
 	private graph?: CrossLinks;
 	private linkLayer?: CrossLinkLayer;
 	private linkPanel?: CrossLinkPanel;
+	private restoreSheetPan?: () => void;
 	private linkNav?: CrossLinkNavigation;
 	private activeTag: string | null = null;
 	private undoStack: Snapshot[] = [];
 	private redoStack: Snapshot[] = [];
 
 	private viewportEl!: HTMLDivElement;
+	private mapControls?: MapControls;
 	private stageEl!: HTMLDivElement;
 	private headerBarEl!: HTMLDivElement;
 	private toolbarEl!: HTMLDivElement;
@@ -126,14 +134,12 @@ export class SproutMapView extends TextFileView {
 	private mobileBarEl!: HTMLDivElement;
 	private mobile?: MobileActions;
 	private redoBtnEl?: HTMLButtonElement;
-	private draft?: { id: string; before: Snapshot; undo: Snapshot[]; redo: Snapshot[]; folded?: string };
+	private draft?: { id: string; before: Snapshot; anchor: string; siblingBefore?: boolean; folded?: string };
 	private focusBannerEl!: HTMLDivElement;
 	private focusBannerLabelEl!: HTMLSpanElement;
 	private tagBarEl!: HTMLDivElement;
 	private hintEl!: HTMLDivElement;
 	private emptyStateEl!: HTMLDivElement;
-	private overviewBtn!: HTMLButtonElement;
-	private overviewState: OverviewState = 'hidden';
 
 	private viewport!: ViewportController;
 	private editor!: TopicEditorOverlay;
@@ -148,6 +154,8 @@ export class SproutMapView extends TextFileView {
 	private renderPending = false;
 	private deferredAnchor?: { svgX: number; svgY: number };
 	private needsFit = true;
+	private resumeOnOpen = false;
+	private readingStored = false;
 	private openingFit: { tx: number; ty: number; scale: number } | null = null;
 	private fontFamily: string | null = null;
 	private widths = new LabelWidths();
@@ -164,7 +172,7 @@ export class SproutMapView extends TextFileView {
 	private searchIndex = -1;
 	/** Folded branches the search opened to reach a match; they fold again once it moves on. */
 	private searchUnfolded = new Set<string>();
-	private lineIndex: LineIndex | null = null;
+	private written?: ReturnType<typeof writeRevision>;
 	/** What the linked Markdown editors were last told, so only real selection changes scroll them. */
 	private linkedSent: { id: string | null; line: number | null; related: string } | null = null;
 
@@ -212,10 +220,16 @@ export class SproutMapView extends TextFileView {
 		});
 		const surface = this.viewportEl.createDiv({ cls: 'sprout-map-surface' });
 		this.stageEl = surface.createDiv({ cls: 'sprout-map-stage' });
-		registerMapGestures(this, this.contentEl, surface);
 		this.emptyStateEl = this.viewportEl.createDiv({ cls: 'sprout-map-empty-cta is-hidden' });
 		this.buildEmptyCta();
-		this.buildOverviewButton();
+		const actions = this.viewportEl.createDiv({ cls: 'sm-map-actions' });
+		this.linkNav = new CrossLinkNavigation(actions, this.viewportEl, () => this.returnFromLink(), () => this.updateMobileBarVisibility());
+		this.mapControls = new MapControls(this.viewportEl, actions, this.renderPrefix,
+			() => !this.viewport.hasPointers && !this.drag,
+			() => this.fitToView(),
+			() => {
+				if (this.selectedId && !this.linkNav?.source) this.openLinks(this.selectedId);
+			});
 
 		this.editor = new TopicEditorOverlay(this.viewportEl);
 		this.notePopover = new NotePopover(this.viewportEl);
@@ -252,16 +266,17 @@ export class SproutMapView extends TextFileView {
 		});
 		this.buildFocusBanner();
 		this.linkPanel = new CrossLinkPanel(this.contentEl);
-		this.linkNav = new CrossLinkNavigation(this.viewportEl, this.viewportEl, () => this.returnFromLink());
 		this.buildToolbar();
 		this.buildMobileActionBar();
 		this.buildHintBar();
-		this.bindEvents();
+		this.bindEvents(registerMapGestures(this, this.contentEl, surface));
 		this.refreshAccess();
 
 		this.resizeObserver = new ResizeObserver((entries) => {
 			this.updateStatusBarClearance();
-			this.positionLinks();
+			// Resize the underlying reading position, then reserve space for the new sheet height.
+			this.restoreSheetPan?.();
+			this.restoreSheetPan = undefined;
 			const pane = entries.find(item => item.target === this.contentEl)?.contentRect;
 			if (pane && Platform.isMobile) {
 				this.contentEl.toggleClass('sm-short', pane.width >= 640 && pane.height <= 440);
@@ -270,7 +285,10 @@ export class SproutMapView extends TextFileView {
 				this.syncKeyboardInset();
 			}
 			const entry = entries.find((item) => item.target === this.viewportEl);
-			if (!entry) return;
+			if (!entry) {
+				this.positionLinks(true);
+				return;
+			}
 			this.scheduleTextCheck();
 			const refit = (this.needsFit || this.isUntouchedFit()) && !this.editor.isOpen();
 			const overview = !refit && this.rendered && this.viewport.isFitted(this.rendered.width, this.rendered.height, 0.5);
@@ -285,6 +303,7 @@ export class SproutMapView extends TextFileView {
 				this.fitInitialView();
 			}
 			this.updateOverviewButton();
+			this.positionLinks(true);
 		});
 		this.resizeObserver.observe(this.viewportEl);
 		if (Platform.isMobile) this.resizeObserver.observe(this.contentEl);
@@ -333,7 +352,7 @@ export class SproutMapView extends TextFileView {
 
 	focusCanvas(): void {
 		window.requestAnimationFrame(() => {
-			if (this.editor?.isOpen() || this.notePopover?.isOpen()) return;
+			if (this.editor?.isOpen() || this.notePopover?.isOpen() || this.stylePanel?.isOpen() || this.linkPanel?.isOpen()) return;
 			// The click that activated this pane may have landed in one of its text fields (find).
 			const active = this.contentEl.doc.activeElement;
 			if (active && this.contentEl.contains(active) && active.matches('input, textarea, [contenteditable="true"]')) return;
@@ -393,6 +412,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	async onClose(): Promise<void> {
+		this.revision++;
 		this.linkPanel?.close();
 		this.linkNav?.reset();
 		this.mobile?.clearUndo();
@@ -410,6 +430,7 @@ export class SproutMapView extends TextFileView {
 		this.notePopover?.saveAndClose();
 		this.imagePreview?.close(false);
 		this.stylePanel?.close(false);
+		if (this.file) this.saveReadingPosition(this.file);
 		this.excerpts?.reset();
 		this.endDrag(true);
 		this.resizeObserver?.disconnect();
@@ -421,8 +442,19 @@ export class SproutMapView extends TextFileView {
 		this.plugin.syncActiveStatusBar();
 	}
 
+	private saveReadingPosition(file: TFile): void {
+		if (!this.readingStored && this.rendered && !this.renderPending && !this.needsFit && this.getCurrentLayout() === 'compact') {
+			this.readingStored = true;
+			rememberOutline(this.app, file.path, this.rendered, this.viewport, this.selectedId, () => this.getLineIndex());
+		}
+	}
+
 	async onUnloadFile(file: TFile): Promise<void> {
+		this.revision++;
+		this.editor?.commitAndClose();
+		this.notePopover?.saveAndClose();
 		this.linkPanel?.close();
+		this.saveReadingPosition(file);
 		this.linkNav?.reset();
 		this.widths.clear();
 		this.excerpts?.reset();
@@ -434,11 +466,18 @@ export class SproutMapView extends TextFileView {
 		await super.onUnloadFile(file);
 	}
 
+	private committedRevision() {
+		// The provisional row exists only in the live tree, never in saved or linked Markdown.
+		const doc = this.draft?.before ?? this.doc;
+		if (this.written?.doc !== doc) this.written = writeRevision(doc);
+		return this.written;
+	}
+
 	getViewData(): string {
 		if (this.locked) return this.lastSavedText;
-		const serialized = serializeDoc(this.doc);
-		this.lastSavedText = serialized.text;
-		return serialized.text;
+		const { text } = this.committedRevision().serialized;
+		if (!this.draft) this.lastSavedText = text;
+		return text;
 	}
 
 	setViewData(data: string, clear: boolean): void {
@@ -451,19 +490,36 @@ export class SproutMapView extends TextFileView {
 		this.destination?.close();
 		this.destination = undefined;
 		this.blockModal?.close();
-		this.editor?.close(false);
-		this.notePopover?.close(false);
+		const draft = this.draft;
+		const previous = draft?.before ?? this.doc;
+		const oldSelection = this.selectedId;
+		const next = parseDoc(data);
+		const editing = this.editor?.activeNodeId;
+		const anchor = draft?.anchor ?? editing ?? this.notePopover?.activeNodeId;
+		const field = draft ? (draft.siblingBefore === undefined ? 'anchor' : 'sibling')
+			: editing ? 'title' : this.notePopover?.editingTail ? 'tail' : 'notes';
+		const match = !clear && anchor && !this.locked ? matchEditingTopic(previous, next, anchor, field) : undefined;
+		const input = this.editor?.draftText ?? this.notePopover?.draftText;
+		const original = !draft && anchor ? findNode(previous.root, anchor) : undefined;
+		const initial = !original ? '' : editing ? (original === previous.root && previous.mode === 'file'
+			? this.file?.basename : editableTitle(original.text)) :
+			(field === 'tail' ? original.section?.tail : original.notes)?.join('\n');
+		const unsaved = input !== initial && !this.locked ? input : undefined;
+		if (!match || !editing) this.editor?.close(false);
+		if (!match || editing) this.notePopover?.close(false);
 		this.imagePreview?.close(false);
 		this.updateMobileBarVisibility();
 		this.lastSavedText = data;
 		this.draft = undefined;
 		this.previewedUrls.clear();
-		const previous = this.doc;
-		const oldSelection = this.selectedId;
-		this.doc = parseDoc(data);
+		if (draft) {
+			this.selectedId = draft.before.selectedId;
+			if (draft.folded) this.collapsedIds.add(draft.folded);
+		}
+		this.doc = next;
 		this.graph = undefined;
 		if (clear) this.exportLinks = undefined;
-		this.lineIndex = null;
+		this.written = undefined;
 
 		// Snapshots contain whole trees. An external edit cannot be undone with a tree from
 		// before the edit. Echoes of our own saves have already returned above.
@@ -485,13 +541,29 @@ export class SproutMapView extends TextFileView {
 			this.stylePanel?.refresh();
 			this.selectedId = this.doc.root.id;
 			this.needsFit = true;
+			this.resumeOnOpen = true;
+			this.readingStored = false;
 			this.openingFit = null;
 		} else {
 			this.carryOverState(previous);
+			if (match) {
+				this.selectedId = match.id;
+				for (const n of (pathTo(this.doc.root, match.id) ?? []).slice(0, -1)) this.collapsedIds.delete(n.id);
+				if (editing) {
+					const topic = draft ? this.previewDraft(match.id, draft.siblingBefore) : match;
+					if (topic) this.editor.retarget(topic.id);
+				} else this.notePopover.retarget(match.id);
+			}
 		}
 
 		if (clear) this.renderMap();
 		else this.redrawAt(this.selectedId, oldSelection);
+		if (match && this.selectedId) {
+			this.revealNode(this.selectedId, false);
+			this.syncEditorPosition();
+		} else if (unsaved) {
+			recoverDraft(this.app, unsaved);
+		}
 		if (clear && this.app.workspace.getActiveViewOfType(SproutMapView) === this) {
 			this.focusCanvas();
 		}
@@ -515,7 +587,7 @@ export class SproutMapView extends TextFileView {
 		this.doc = parseDoc('');
 		this.graph = undefined;
 		this.linkLayer = undefined;
-		this.lineIndex = null;
+		this.written = undefined;
 		this.lastSavedText = '';
 		this.selectedId = null;
 		this.collapsedIds.clear();
@@ -580,7 +652,6 @@ export class SproutMapView extends TextFileView {
 		const button = this.lockBtn.buttonEl;
 		button.toggleClass('is-active', next);
 		button.setAttribute('aria-pressed', String(next));
-		this.viewportEl.setAttribute('aria-description', next ? t('readOnlyHint') : '');
 	}
 
 	private addAccessItems(menu: Menu): void {
@@ -666,11 +737,21 @@ export class SproutMapView extends TextFileView {
 		this.needsFit = false;
 		this.openingFit = null;
 		this.viewport.fit(this.rendered.width, this.rendered.height, false, true);
-		// Opening a wide map at full extent can shrink labels to just a few pixels on a phone.
-		// Keep the central topic readable. The explicit Fit action still shows the whole map.
+		// Keep long outlines readable. Explicit Fit still shows the whole map.
+		const outline = this.getCurrentLayout() === 'compact';
 		const root = this.rendered.nodes.get(this.doc.root.id);
-		const readableScale = Math.min(1, 12 / this.style().fontSize);
-		if (Platform.isMobile && root && this.viewport.scale < readableScale) {
+		const readableScale = Math.min(1, (outline ? 13 : 12) / this.style().fontSize);
+		if (this.resumeOnOpen) {
+			this.resumeOnOpen = false;
+			if (outline && this.file) {
+				const id = resumeOutline(this.app, this.file.path, this.rendered, this.viewport, readableScale, () => this.getLineIndex());
+				if (id) {
+					this.selectNode(id, false);
+					return;
+				}
+			}
+		}
+		if ((outline || Platform.isMobile) && root && this.viewport.scale < readableScale) {
 			this.viewport.showAt(readableScale, this.rendered.width, this.rendered.height, {
 				x: root.svgX,
 				y: root.svgY,
@@ -688,12 +769,17 @@ export class SproutMapView extends TextFileView {
 		this.viewport.fit(this.rendered.width, this.rendered.height, animate);
 	}
 
+	private fitAfterLayoutChange(): void {
+		if (this.getCurrentLayout() === 'compact') this.fitInitialView();
+		else this.fitToView(true);
+	}
+
 	expandAll(): void {
 		this.linkNav?.keepFold();
 		if (this.collapsedIds.size === 0) return;
 		this.collapsedIds.clear();
 		this.redrawAt(null);
-		this.fitToView(true);
+		this.fitAfterLayoutChange();
 	}
 
 	collapseAllBranches(): void {
@@ -704,23 +790,70 @@ export class SproutMapView extends TextFileView {
 		}
 		this.restoreVisibleSelection();
 		this.redrawAt(null);
-		this.fitToView(true);
+		this.fitAfterLayoutChange();
 	}
 
 	async copyMarkdown(nodeId?: string): Promise<void> {
+		if (!await this.writeMarkdown(nodeId)) return;
+		this.flashShareSuccess();
+		new Notice(nodeId && nodeId !== this.doc.root.id ? t('noticeBranchCopied') : t('noticeMapCopied'));
+	}
+
+	private confirmRemoval(id: string, cut: boolean): boolean {
+		if (this.locked || this.draft || id === this.doc.root.id) return false;
+		const node = findNode(this.doc.root, id);
+		if (!node) return false;
+		const graph = this.connections();
+		const { file, accessVersion, revision } = this;
+		const pending = reviewBranchRemoval(this.app, graph, node, cut, n => this.topicName(n), () => {
+			if (this.locked || this.draft || this.graph !== graph || this.file !== file || this.accessVersion !== accessVersion || this.revision !== revision ||
+				this.stageEl?.isConnected === false || this.editor?.isOpen() || this.notePopover?.isOpen() ||
+				(cut && this.selectedId !== id)) {
+				new Notice(t('linkStale'));
+				return;
+			}
+			if (cut) void this.performCut(id);
+			else this.performDelete(id);
+		});
+		return !pending;
+	}
+
+	private async cutBranch(id: string): Promise<void> {
+		if (this.confirmRemoval(id, true)) await this.performCut(id);
+	}
+
+	private async performCut(id: string): Promise<void> {
+		const { doc, file, revision, accessVersion } = this;
+		if (!await this.writeMarkdown(id)) return;
+		if (this.locked || this.doc !== doc || this.file !== file || this.revision !== revision ||
+			this.accessVersion !== accessVersion || this.selectedId !== id || this.stageEl?.isConnected === false ||
+			this.editor?.isOpen() || this.notePopover?.isOpen() || this.drag) {
+			new Notice(t('noticeCutChanged'));
+			return;
+		}
+		this.performDelete(id);
+		new Notice(t('noticeCut'));
+	}
+
+	private async writeMarkdown(nodeId?: string): Promise<boolean> {
+		if (this.draft) return false;
 		let text: string;
 		if (nodeId && nodeId !== this.doc.root.id) {
 			const target = findNode(this.doc.root, nodeId);
-			if (!target) return;
+			if (!target) return false;
 			const lines: string[] = [];
 			writeList([branchForClipboard(this.connections(), target)], this.doc.indent, lines);
 			text = lines.join(this.doc.eol);
 		} else {
-			text = serializeDoc(this.doc).text;
+			text = this.committedRevision().serialized.text;
 		}
-		await navigator.clipboard.writeText(text);
-		this.flashShareSuccess();
-		new Notice(nodeId && nodeId !== this.doc.root.id ? t('noticeBranchCopied') : t('noticeMapCopied'));
+		try {
+			await navigator.clipboard.writeText(text);
+			return true;
+		} catch {
+			new Notice(t('noticeWriteClipFailed'));
+			return false;
+		}
 	}
 
 	copyAsImage(): Promise<void> {
@@ -830,46 +963,129 @@ export class SproutMapView extends TextFileView {
 		return !!this.file && this.app.metadataCache.getFirstLinkpathDest(path, this.file.path)?.path === this.file.path;
 	}
 
-	private positionLinks(): void {
+	private currentLinkStatus() {
+		return {
+			graph: this.connections(), mode: this.style().crossLinks,
+			selected: this.selectedId, overview: this.viewport.isOverview,
+			expanded: this.linkLayer?.visibleCount ?? 0, locked: this.locked,
+		};
+	}
+
+	private addLinkOverview(menu: Menu): void {
+		const status = this.currentLinkStatus();
+		const { title } = linkStatus(status);
+		const missing = status.graph.unresolved.size ? ' · ' + t('linkUnresolved') : '';
+		menu.addItem(item => item.setTitle(title + missing).setIcon('link')
+			.onClick(() => this.deferAfterMenu(() => this.showLinkOverview())));
+	}
+
+	private showLinkOverview(missingFrom?: string): void {
+		if (this.draft || this.editor.isOpen() || this.notePopover.isOpen()) return;
+		const status = this.currentLinkStatus();
+		const { graph, selected } = status;
+		const valid = () => {
+			if (graph === this.graph && this.stageEl.isConnected) return true;
+			new Notice(t('linkStale'));
+			return false;
+		};
+		const canAdd = selected && !status.locked && graph.nodes.has(selected) &&
+			(graph.neighbours.get(selected)?.size ?? 0) < graph.nodes.size - 1;
+		openLinkOverview(this.app, {
+			...status, title: n => this.topicName(n), index: () => this.getLineIndex(),
+			visible: id => !!this.rendered?.nodes.has(id),
+			add: canAdd ? () => { if (valid()) this.startLink(selected); } : undefined,
+			repair: line => { if (valid()) void this.switchToMarkdown(line); },
+			open: (from, to) => {
+				if (!valid()) return;
+				if (selected === to || (selected !== from && !this.rendered?.nodes.has(from) && this.rendered?.nodes.has(to))) {
+					[from, to] = [to, from];
+				}
+				if (selected && selected !== from) this.followLink(selected, from, false);
+				else this.locate(from, false);
+				this.openLinks(from, to);
+			},
+		}, missingFrom);
+	}
+
+	private positionLinks(reveal = false): void {
 		const id = this.linkPanel?.source;
 		if (!id) return;
 		const node = this.rendered?.nodes.get(id);
-		if (node) this.linkPanel?.position(node.el.getBoundingClientRect(), this.statusOverlap, this.getCurrentLayout() === 'compact');
-		else this.linkPanel?.close();
+		if (!node) {
+			this.linkPanel?.close();
+			return;
+		}
+		this.linkPanel?.position(node.el.getBoundingClientRect(), this.statusOverlap,
+			this.getCurrentLayout() === 'compact', this.viewportEl.getBoundingClientRect().top, reveal);
+		if (reveal) this.restoreSheetPan = this.revealAboveLinkSheet(id);
 	}
 
 	private openLinks(id: string, target?: string): void {
 		if (!this.rendered?.nodes.has(id)) return;
+		this.linkPanel?.close();
 		this.selectNode(id, false);
 		this.linkNav?.cancel();
 		this.stylePanel.close(false);
 		const graph = this.connections();
+		const { accessVersion, file, revision } = this;
 		this.linkPanel?.open({
 			id, target, graph, title: n => this.topicName(n),
+			folded: target => !this.rendered?.nodes.has(target),
 			preview: target => this.linkLayer?.show(id, target),
 			jump: target => this.followLink(id, target),
 			add: this.locked ? undefined : () => this.startLink(id),
-			remove: this.locked ? undefined : link => {
-				if (this.locked || this.graph !== graph) return;
+			remove: this.locked ? undefined : link => reviewUnlink(this.app, graph, link, n => this.topicName(n), () => {
+				if (this.locked || this.draft || this.graph !== graph || this.accessVersion !== accessVersion ||
+					this.file !== file || this.revision !== revision || this.stageEl?.isConnected === false) {
+					new Notice(t('linkStale'));
+					return;
+				}
 				const before = this.snapshot();
 				if (!removeCrossLink(graph, link.from, link.to)) {
-					new Notice(t('crossLinkRename'));
+					new Notice(t('linkUnsafe'));
 					return;
 				}
 				this.pushUndo(before);
 				this.commitChange();
 				new Notice(t('crossLinkRemoved'));
-			},
+			}),
 			onClose: () => {
+				this.restoreSheetPan?.();
+				this.restoreSheetPan = undefined;
 				this.linkLayer?.show(this.selectedId);
 				this.viewportEl.focus({ preventScroll: true });
 			},
 		});
-		this.positionLinks();
+		this.positionLinks(true);
+	}
+
+	/** A bottom sheet must not cover the source. Undo only our own temporary pan. */
+	private revealAboveLinkSheet(id: string): (() => void) | undefined {
+		const top = this.linkPanel?.sheetTop?.();
+		const node = this.rendered?.nodes.get(id);
+		if (top === undefined || !node) return;
+		const sheet = top - this.viewportEl.getBoundingClientRect().top;
+		const view = this.viewport;
+		const { width, height } = view.viewportSize;
+		if (sheet <= 0 || height <= 0 || (!Platform.isMobile && width > 540)) return;
+		view.finishAnimation();
+		const topic = view.svgToViewport(node.svgX, node.svgY);
+		const room = Math.min(sheet, height);
+		const inset = Math.min(room / 2, node.height * view.scale / 2 + 12);
+		const side = Math.min(width / 2, node.width * view.scale / 2 + 12);
+		const dx = Math.max(side, Math.min(width - side, topic.x)) - topic.x;
+		const dy = Math.max(inset, Math.min(room - inset, topic.y)) - topic.y;
+		if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+		view.panBy(dx, dy, false);
+		const { tx, ty, scale } = view;
+		return () => {
+			if (view.tx === tx && view.ty === ty && view.scale === scale) view.panBy(-dx, -dy, false);
+		};
 	}
 
 	private startLink(from: string): void {
-		if (this.locked || !this.rendered?.nodes.has(from)) return;
+		if (this.locked || !this.rendered?.nodes.has(from) || this.draft || this.editor?.isOpen() || this.notePopover?.isOpen()) return;
+		this.closeSearch(false);
 		const graph = this.connections();
 		if (!graph.nodes.has(from)) return;
 		const targets = new Map(graph.nodes);
@@ -904,20 +1120,23 @@ export class SproutMapView extends TextFileView {
 		new Notice(t('crossLinkAdded'));
 	}
 
-	private followLink(from: string, to: string): void {
+	private followLink(from: string, to: string, animate = true): void {
 		const node = this.rendered?.nodes.get(from);
-		const source = this.connections().nodes.get(from);
+		const source = from === this.doc.root.id ? this.doc.root : this.connections().nodes.get(from);
 		const path = pathTo(this.doc.root, to);
 		if (!node || !source || !path || !this.linkNav) return;
 		const opened = new Set<string>();
 		for (const n of path.slice(0, -1)) {
 			if (this.collapsedIds.delete(n.id)) opened.add(n.id);
 		}
-		this.linkNav.remember(node, this.topicName(source), this.viewport, opened);
-		if (this.activeTag) this.toggleTagHighlight(null);
+		this.linkNav.remember(node, this.topicName(source), this.viewport, opened, this.activeTag);
+		if (this.activeTag) {
+			this.activeTag = null;
+			this.refreshFocus();
+		}
 		if (opened.size) this.renderMap(true);
 		this.selectNode(to, false);
-		this.locate(to);
+		this.locate(to, animate);
 	}
 
 	private returnFromLink(): void {
@@ -932,6 +1151,10 @@ export class SproutMapView extends TextFileView {
 		for (const id of origin.opened) this.collapsedIds.add(id);
 		for (const n of path.slice(0, -1)) this.collapsedIds.delete(n.id);
 		this.selectedId = origin.id;
+		if (origin.tag) {
+			this.activeTag = origin.tag;
+			this.updateFocusUi();
+		}
 		this.renderMap(true);
 		const node = this.rendered?.nodes.get(origin.id);
 		if (!node) return;
@@ -940,12 +1163,12 @@ export class SproutMapView extends TextFileView {
 		this.viewportEl.focus({ preventScroll: true });
 	}
 
-	private locate(id: string): void {
+	private locate(id: string, animate = true): void {
 		const layout = this.rendered?.nodes.get(id);
 		if (!layout) return;
 		this.openingFit = null;
 		this.viewport.scale = Math.max(this.viewport.scale, Math.min(1, 13 / this.style().fontSize));
-		this.viewport.centerOn(layout.svgX, layout.svgY);
+		this.viewport.centerOn(layout.svgX, layout.svgY, animate);
 	}
 
 	private updatePath(): void {
@@ -968,6 +1191,7 @@ export class SproutMapView extends TextFileView {
 	toggleFocusMode(force?: boolean): void {
 		const next = force !== undefined ? force : !this.focusMode;
 		if (next === this.focusMode) return;
+		this.linkNav?.forgetTags();
 		this.focusMode = next;
 		if (next) this.activeTag = null;
 		this.refreshFocus();
@@ -985,6 +1209,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	toggleTagHighlight(tag: string | null): void {
+		this.linkNav?.forgetTags();
 		const next = tag && this.activeTag?.toLowerCase() === tag.toLowerCase() ? null : tag;
 		this.activeTag = next;
 		if (next) {
@@ -1017,7 +1242,7 @@ export class SproutMapView extends TextFileView {
 		if (this.locked) return;
 		const before = this.getCurrentLayout();
 		await this.plugin.setStyleForFile(this.file?.path, patch);
-		if (this.getCurrentLayout() !== before) this.fitToView(true);
+		if (this.getCurrentLayout() !== before) this.fitAfterLayoutChange();
 	}
 
 	async setLayout(layout: LayoutId): Promise<void> {
@@ -1091,36 +1316,8 @@ export class SproutMapView extends TextFileView {
 		});
 	}
 
-	private buildOverviewButton(): void {
-		const label = t('returnOverview');
-		const button = new ButtonComponent(this.viewportEl)
-			.setClass('sm-return-overview').setIcon('shrink')
-			.setTooltip(Platform.isMobile ? label : withKeys(label, ['Mod', '0']), { placement: 'left' }).buttonEl;
-		this.overviewBtn = button;
-		this.overviewState = 'hidden';
-		button.type = 'button';
-		button.dataset.overview = this.overviewState;
-		button.inert = true;
-		button.createSpan({ cls: 'sm-overview-label', text: t('mobileFit'), attr: { 'aria-hidden': 'true' } });
-		// Touch is handled on release alongside pan and pinch. Preserve the draft and search focus.
-		button.addEventListener('dblclick', evt => evt.stopPropagation());
-		button.addEventListener('click', evt => {
-			evt.stopPropagation();
-			if (this.viewport.hasPointers || this.drag || !button.isConnected || button.inert) return;
-			this.fitToView();
-		});
-	}
-
 	private updateOverviewButton(): void {
-		const button = this.overviewBtn;
-		if (!button) return;
-		const map = this.rendered;
-		const state = map ? this.viewport.overviewState(map.width, map.height, this.overviewState) : 'hidden';
-		if (this.overviewState === state) return;
-		this.overviewState = state;
-		if (state === 'hidden' && button === button.ownerDocument.activeElement) this.viewportEl.focus({ preventScroll: true });
-		button.inert = state === 'hidden';
-		button.dataset.overview = state;
+		this.mapControls?.update(this.viewport, this.rendered);
 	}
 
 	private buildToolbar(): void {
@@ -1245,6 +1442,7 @@ export class SproutMapView extends TextFileView {
 		const hidden = (el: HTMLElement | undefined) => !!el && !el.isShown();
 		const sections: ((m: Menu) => void)[] = [];
 		sections.push(m => this.addAccessItems(m));
+		sections.push(m => this.addLinkOverview(m));
 		const browsing = Platform.isMobile && (this.focusMode || this.activeTag);
 		if (browsing || (!this.locked && hidden(this.styleBtnEl))) {
 			sections.push(m => {
@@ -1284,7 +1482,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private runMobileAction(action: MobileAction, evt: MouseEvent): void {
-		if (this.locked) return;
+		if (this.locked || this.linkNav?.source) return;
 		const id = this.selectedId ?? this.doc.root.id;
 		switch (action) {
 			case 'edit': return this.openInlineEditor(id, false);
@@ -1305,12 +1503,17 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private updateMobileActions(): void {
+		const path = this.selectedId ? pathTo(this.doc.root, this.selectedId) : [this.doc.root];
+		if (!path) return;
+		const node = path[path.length - 1]!;
+		if (this.mapControls) {
+			const related = this.renderedStyle?.crossLinks === 'hidden' ? 0 : this.connections().neighbours.get(node.id)?.size ?? 0;
+			this.mapControls.describe(this.topicName(node), path.length, node.children.length ? this.collapsedIds.has(node.id) : null,
+				related, this.viewport.scale, this.locked);
+		}
 		if (!this.mobile) return;
-		const node = this.selectedId ? findNode(this.doc.root, this.selectedId) : this.doc.root;
-		if (!node) return;
 		const root = node === this.doc.root;
 		this.updatePath();
-		this.viewportEl.setAttribute('aria-label', this.topicName(node));
 		if (this.locked) return;
 		this.mobile.update({ id: node.id, root, virtual: root && this.doc.mode === 'file', task: node.task,
 			branch: node.children.length > 0, fold: this.foldBtn.buttonEl.disabled ? null :
@@ -1331,7 +1534,7 @@ export class SproutMapView extends TextFileView {
 		if (!this.mobileBarEl) return;
 		const busy = this.editor.isOpen() || this.notePopover.isOpen() || this.imagePreview.isOpen() || this.stylePanel.isOpen();
 		if (busy) this.mobile?.clearUndo();
-		this.mobileBarEl.toggleClass('is-hidden', this.locked || busy || !!this.searchBar?.isOpen());
+		this.mobileBarEl.toggleClass('is-hidden', this.locked || busy || !!this.searchBar?.isOpen() || !!this.linkNav?.source);
 		this.contentEl.toggleClass('sm-overlay-open', busy);
 		this.syncKeyboardInset();
 		this.updateStatusBarClearance();
@@ -1378,7 +1581,7 @@ export class SproutMapView extends TextFileView {
 			item.createSpan({ text: label });
 		}
 	}
-	private bindEvents(): void {
+	private bindEvents(handledTap: (event: PointerEvent) => void): void {
 		const win = this.viewportEl.win;
 		let pressed: TouchAction | null = null;
 		let lastTouchOnTopic = -Infinity;
@@ -1410,14 +1613,14 @@ export class SproutMapView extends TextFileView {
 			const rawTarget = evt.targetNode;
 			let target = rawTarget?.instanceOf(Element) ? rawTarget : rawTarget?.parentElement;
 			if (!target || this.emptyStateEl.contains(target) || target.closest('.sm-link-nav')) return;
-			const overview = this.overviewBtn.contains(target);
-			if (overview) {
+			const control = this.mapControls?.controlFor(target);
+			if (control) {
 				evt.preventDefault();
 				evt.stopPropagation();
 				if (evt.pointerType !== 'touch') return;
 			}
 
-			if (evt.pointerType === 'touch' && (overview || target.closest('.sprout-map-surface'))) {
+			if (evt.pointerType === 'touch' && (control || target.closest('.sprout-map-surface'))) {
 				evt.stopPropagation();
 				// Keep the stream alive if selection or editing replaces the original SVG target.
 				try {
@@ -1444,10 +1647,10 @@ export class SproutMapView extends TextFileView {
 				this.viewport.handoffPinch(first.pointerId, first.lastX, first.lastY, evt);
 				return;
 			}
-			if (overview) {
+			if (control) {
 				this.lastNodeTap = null;
 				lastTouchOnTopic = evt.timeStamp;
-				pressed = new TouchAction(win, evt, this.overviewBtn, () => this.fitToView());
+				pressed = new TouchAction(win, evt, control, () => control.click());
 				return;
 			}
 			if (evt.pointerType === 'touch' && target.closest('.sprout-map-surface')) {
@@ -1627,6 +1830,7 @@ export class SproutMapView extends TextFileView {
 				const tap = pressed;
 				if (evt.type === 'pointermove' && !tap.moved(evt)) return;
 				pressed = null;
+				handledTap(evt);
 				tap.finish(evt);
 				if (evt.type === 'pointermove') {
 					this.viewport.startPan(evt, tap.x, tap.y);
@@ -1735,7 +1939,18 @@ export class SproutMapView extends TextFileView {
 
 		// MindNode keyboard navigation & editing shortcuts (both directly on viewportEl and when this leaf is active).
 		this.registerDomEvent(this.viewportEl, 'keydown', (evt: KeyboardEvent) => {
-			if (this.editor.isOpen() || this.notePopover.isOpen() || evt.targetNode?.instanceOf(HTMLButtonElement)) return;
+			if (this.editor.isOpen() || this.notePopover.isOpen() || this.stylePanel.isOpen() || this.linkPanel?.isOpen()) return;
+			if (evt.key === 'Escape' && this.linkNav?.source) {
+				evt.preventDefault();
+				this.linkNav.cancel();
+				return;
+			}
+			if (evt.key === 'Escape' && evt.targetNode !== this.viewportEl) {
+				evt.preventDefault();
+				this.viewportEl.focus({ preventScroll: true });
+				return;
+			}
+			if (evt.targetNode?.instanceOf(HTMLButtonElement)) return;
 			const target = evt.targetNode;
 			if (target?.instanceOf(Element) && (evt.key === 'Enter' || evt.key === ' ')) {
 				const index = this.previewIndex(target);
@@ -1754,12 +1969,13 @@ export class SproutMapView extends TextFileView {
 					return;
 				}
 			}
-			this.handleKeydown(evt);
+			// Focusable SVG controls have their own keyboard contract. Only the canvas edits topics.
+			if (target === this.viewportEl) this.handleKeydown(evt);
 		});
 
 		this.registerDomEvent(win, 'keydown', (evt: KeyboardEvent) => {
 			if (evt.defaultPrevented) return;
-			if (this.editor.isOpen() || this.notePopover.isOpen()) return;
+			if (this.editor.isOpen() || this.notePopover.isOpen() || this.stylePanel.isOpen() || this.linkPanel?.isOpen()) return;
 			if (this.app.workspace.getActiveViewOfType(SproutMapView) !== this) return;
 			if (this.viewportEl.contains(evt.targetNode)) return;
 			if (this.contentEl.ownerDocument.querySelector('.modal-container, .menu, .prompt')) return;
@@ -1797,6 +2013,10 @@ export class SproutMapView extends TextFileView {
 				evt.preventDefault();
 				this.openContextMenuAt(rect.left + rect.width / 2, rect.bottom, currentId);
 			}
+			return;
+		}
+		if (this.linkNav?.source && mod && ['x', 'v', 'z', 'y'].includes(key.toLowerCase())) {
+			evt.preventDefault();
 			return;
 		}
 		if (this.linkNav?.source && !mod) {
@@ -1894,8 +2114,7 @@ export class SproutMapView extends TextFileView {
 		if (mod && key.toLowerCase() === 'x') {
 			evt.preventDefault();
 			if (!this.locked && currentId !== this.doc.root.id) {
-				void this.copyMarkdown(currentId);
-				this.deleteSelected();
+				void this.cutBranch(currentId);
 			}
 			return;
 		}
@@ -1953,7 +2172,7 @@ export class SproutMapView extends TextFileView {
 		}
 
 		// Add child (Tab) / sibling (Enter).
-		if (key === 'Tab' && !mod) {
+		if (key === 'Tab' && !mod && !evt.shiftKey) {
 			evt.preventDefault();
 			this.triggerAddChild(currentId);
 			return;
@@ -2029,7 +2248,6 @@ export class SproutMapView extends TextFileView {
 	private renderMap(reuse = false): void {
 		if (!this.stageEl) return;
 		this.stopLayoutMotion();
-		this.lineIndex = null;
 		if (!this.viewportEl.isShown()) {
 			// Keep the latest model without letting commands or excerpts use an obsolete SVG.
 			if (!this.renderPending) {
@@ -2251,7 +2469,36 @@ export class SproutMapView extends TextFileView {
 		this.updateMobileBarVisibility();
 	}
 
-	private openNotePopover(nodeId: string, tail = false): void {
+	private saveNote(id: string, tail: boolean, notes: string[]): void {
+		const { doc, file, accessVersion, revision } = this;
+		const plan = planNote(doc, id, tail, notes);
+		const valid = () => !this.locked && doc === this.doc && file === this.file &&
+			accessVersion === this.accessVersion && revision === this.revision && this.stageEl?.isConnected !== false;
+		const apply = (next: MapDoc) => {
+			if (!valid()) return recoverDraft(this.app, notes.join('\n'));
+			const graph = new CrossLinks(next);
+			if ([...graph.duplicateBlocks].some(name => !this.connections().duplicateBlocks.has(name))) {
+				return recoverDraft(this.app, notes.join('\n'), t('crossLinkAmbiguous'));
+			}
+			this.pushUndo();
+			this.doc = next;
+			this.commitChange();
+		};
+		const literal = plan.text;
+		const topics = plan.topics;
+		if (!literal && !topics) return recoverDraft(this.app, notes.join('\n'), t('unsafeTitle'));
+		if (literal && !plan.count) return apply(literal);
+		const choices = [];
+		if (literal) choices.push({ label: t('noteAsText'), run: () => apply(literal) });
+		if (topics) choices.push({ label: t('noteAsTopics') + ' (' + plan.count + ')', run: () => apply(topics) });
+		reviewChange(this.app, t('noteListTitle'), t('noteListHint'), notes, choices, () => {
+			if (!valid()) return recoverDraft(this.app, notes.join('\n'));
+			this.openNotePopover(id, tail, notes);
+		});
+	}
+
+	private openNotePopover(nodeId: string, tail = false, retry?: string[]): void {
+		this.linkNav?.cancel();
 		if (this.doc.mode === 'file' && nodeId === this.doc.root.id) {
 			new Notice(t('noticeSelectBranchNote'));
 			return;
@@ -2275,7 +2522,8 @@ export class SproutMapView extends TextFileView {
 			nodeId,
 			readOnly: this.locked,
 			title: displayText(node.text, this.doc.references) || t('topicPlaceholder'),
-			notes,
+			notes: retry ?? notes,
+			tail: editTail,
 			preserveSpacing: !!node.section || !!node.sourceNotes,
 			anchor,
 			bottomInset: this.statusOverlap,
@@ -2288,12 +2536,7 @@ export class SproutMapView extends TextFileView {
 				const changed =
 					notes.length !== nextNotes.length ||
 					notes.some((line, idx) => line !== nextNotes[idx]);
-				if (changed) {
-					this.pushUndo();
-					if (editTail && target.section) target.section = { ...target.section, tail: nextNotes };
-					else target.notes = nextNotes;
-					this.commitChange();
-				}
+				if (changed) this.saveNote(id, editTail, nextNotes);
 			},
 			onClose: () => {
 				this.updateMobileBarVisibility();
@@ -2346,7 +2589,15 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private snapshot(): Snapshot {
-		return { root: cloneTree(this.doc.root), mode: this.doc.mode, selectedId: this.selectedId };
+		return { ...this.doc, root: cloneTree(this.doc.root), selectedId: this.selectedId };
+	}
+
+	private restoreSnapshot(snapshot: Snapshot): void {
+		const { selectedId, ...doc } = snapshot;
+		this.doc = doc;
+		this.graph = undefined;
+		this.written = undefined;
+		this.selectedId = selectedId ?? doc.root.id;
 	}
 
 	private pushUndo(before = this.snapshot()): void {
@@ -2356,29 +2607,39 @@ export class SproutMapView extends TextFileView {
 		this.updateHistoryUi();
 	}
 
-	private commitChange(change?: { task: string; previous: string | null } | { node: MapNode; previous: string }, anchor = this.selectedId): void {
+	private commitChange(change?: { task: string; previous: string | null } | { node: MapNode; previous: string }, anchor = this.selectedId, deferRender = false): void {
 		this.linkPanel?.close();
 		this.linkNav?.cancel();
 		this.endDrag(true);
 		if (!change || !('task' in change)) this.graph = undefined;
+		// Edits can mutate a tree in place. Always replace the old revision before requesting a save.
+		this.written = writeRevision(this.doc);
+		const { serialized } = this.written;
+		if (needsNewRoot(this.doc)) {
+			this.doc = parseRevision(this.doc, serialized);
+			this.written = undefined;
+			this.graph = undefined;
+			this.collapsedIds.delete(this.doc.root.id);
+			if (!this.selectedId || !findNode(this.doc.root, this.selectedId)) this.selectedId = this.doc.root.id;
+		}
 		this.restoreVisibleSelection();
-		const serialized = serializeDoc(this.doc);
 		this.doc.references = serialized.text.includes(']:') ? linkDefinitions(serialized.text.split(this.doc.eol)) : undefined;
 		this.linkNav?.reconcile(id => {
-			const node = this.connections().nodes.get(id);
+			const node = id === this.doc.root.id ? this.doc.root : this.connections().nodes.get(id);
 			return node ? this.topicName(node) : undefined;
 		});
+		this.revision++;
 		this.data = serialized.text;
 		this.lastSavedText = serialized.text;
 		this.requestSave();
 		this.updateHistoryUi();
+		if (deferRender) return;
 		const patched = change && this.rendered && ('task' in change
 			? updateTask(this.rendered, this.doc.root, change.task, change.previous)
 			: !change.node.marker.startsWith('#') && this.fontFamily && this.renderedStyle && patchPlainLabel(this.rendered, change.node, change.previous,
 				this.widths, this.renderedStyle.fontSize, this.fontFamily, this.renderedStyle.maxNodeWidth));
 		if (patched) {
 			this.updateMobileActions();
-			this.lineIndex = null;
 			this.refreshSearch();
 			this.syncLinkedEditor();
 			this.plugin.syncActiveStatusBar();
@@ -2388,24 +2649,20 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private undo(): void {
-		if (this.locked) return;
+		if (this.locked || this.draft) return;
 		const snap = this.undoStack.pop();
 		if (!snap) return;
 		this.redoStack.push(this.snapshot());
-		this.doc.root = snap.root;
-		this.doc.mode = snap.mode;
-		this.selectedId = snap.selectedId ?? this.doc.root.id;
+		this.restoreSnapshot(snap);
 		this.commitChange();
 	}
 
 	private redo(): void {
-		if (this.locked) return;
+		if (this.locked || this.draft) return;
 		const snap = this.redoStack.pop();
 		if (!snap) return;
 		this.undoStack.push(this.snapshot());
-		this.doc.root = snap.root;
-		this.doc.mode = snap.mode;
-		this.selectedId = snap.selectedId ?? this.doc.root.id;
+		this.restoreSnapshot(snap);
 		this.commitChange();
 	}
 
@@ -2418,32 +2675,36 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private startDraft(anchor: string, siblingBefore?: boolean): void {
-		if (this.locked) return;
-		const before = this.snapshot();
-		const child = siblingBefore === undefined || anchor === this.doc.root.id;
-		const created = child ? addChildNode(this.doc, anchor) : addSiblingNode(this.doc, anchor, siblingBefore);
+		if (this.locked || this.draft || this.editor?.activeNodeId || this.notePopover?.activeNodeId) return;
+		const created = this.previewDraft(anchor, siblingBefore);
 		if (!created) return;
-		const folded = child && this.collapsedIds.delete(anchor) ? anchor : undefined;
-		// Cancelling a draft must also restore redo and any evicted oldest history entry.
-		this.draft = { id: created.id, before, undo: this.undoStack.slice(), redo: this.redoStack, folded };
-		this.pushUndo(before);
-		this.selectedId = created.id;
-		this.commitChange(undefined, anchor);
+		this.redrawAt(anchor);
 		this.openInlineEditor(created.id, true);
 	}
 
+	/** Preview on the canvas only. Save, history and linked editors see the committed document. */
+	private previewDraft(anchor: string, siblingBefore?: boolean): MapNode | null {
+		const before = this.snapshot();
+		const child = siblingBefore === undefined || anchor === this.doc.root.id;
+		const created = child ? addChildNode(this.doc, anchor) : addSiblingNode(this.doc, anchor, siblingBefore);
+		if (!created) return null;
+		const folded = child && this.collapsedIds.delete(anchor) ? anchor : undefined;
+		this.draft = { id: created.id, before, anchor, siblingBefore: child ? undefined : siblingBefore, folded };
+		this.selectedId = created.id;
+		this.graph = undefined;
+		this.linkPanel?.close();
+		this.linkNav?.cancel();
+		this.endDrag(true);
+		return created;
+	}
+
 	private cancelDraft(id: string): void {
-		if (this.locked) return;
 		const draft = this.draft;
-		if (!draft || draft.id !== id || this.undoStack[this.undoStack.length - 1] !== draft.before) return;
+		if (!draft || draft.id !== id) return;
 		this.draft = undefined;
-		this.doc.root = draft.before.root;
-		this.doc.mode = draft.before.mode;
-		this.selectedId = draft.before.selectedId;
+		this.restoreSnapshot(draft.before);
 		if (draft.folded) this.collapsedIds.add(draft.folded);
-		this.undoStack = draft.undo;
-		this.redoStack = draft.redo;
-		this.commitChange();
+		this.redrawAt(draft.anchor);
 	}
 
 	private deleteSelected(): void {
@@ -2451,7 +2712,10 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private deleteNode(id: string): void {
-		if (this.locked) return;
+		if (this.confirmRemoval(id, false)) this.performDelete(id);
+	}
+
+	private performDelete(id: string): void {
 		const node = findNode(this.doc.root, id);
 		if (!node || node === this.doc.root) return;
 		const before = this.snapshot();
@@ -2468,7 +2732,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private reorderNode(id: string, delta: -1 | 1): void {
-		if (this.locked) return;
+		if (this.locked || this.draft) return;
 		const before = this.snapshot();
 		if (!moveNodeAmongSiblings(this.doc, id, delta)) return;
 		this.pushUndo(before);
@@ -2477,14 +2741,23 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private toggleTask(id: string, checkboxClickOnly: boolean): void {
-		if (this.locked) return;
+		if (this.locked || this.draft) return;
 		const node = findNode(this.doc.root, id);
 		if (!node || (this.doc.mode === 'file' && node === this.doc.root)) return;
 		const previous = node.task;
 		const before = this.snapshot();
 		if (!cycleNodeTask(this.doc, id, checkboxClickOnly)) return;
+		const title = node.text;
+		// Removing a checkbox can expose a second checkbox or turn the line into a rule.
+		if ((node.task === null || previous === null) && title) node.text = stableTitle(node, title);
+		if (node.text !== title && !safeTitleChange(this.doc, node, title)) {
+			node.task = previous;
+			node.text = title;
+			new Notice(t('unsafeTitle'));
+			return;
+		}
 		this.pushUndo(before);
-		this.commitChange({ task: id, previous });
+		this.commitChange(title === node.text ? { task: id, previous } : undefined);
 	}
 
 	private toggleCollapse(id: string): void {
@@ -2503,9 +2776,11 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private async pasteFromClipboard(targetId: string): Promise<void> {
-		if (this.locked) return;
+		if (this.locked || this.draft) return;
+		const { file, selectedId } = this;
 		const version = this.accessVersion;
 		const doc = this.doc;
+		const revision = this.revision;
 		let clip = '';
 		try {
 			clip = await navigator.clipboard.readText();
@@ -2513,7 +2788,13 @@ export class SproutMapView extends TextFileView {
 			new Notice(t('noticeReadClipFailed'));
 			return;
 		}
-		if (this.locked || version !== this.accessVersion || doc !== this.doc) return;
+		if (this.locked || version !== this.accessVersion || doc !== this.doc || revision !== this.revision ||
+			this.file !== file || this.selectedId !== selectedId || this.linkNav?.source ||
+			this.draft || this.editor?.isOpen() || this.notePopover?.isOpen() || this.stageEl?.isConnected === false) return;
+		if (!closedBlocks(clip.split(/\r?\n/))) {
+			new Notice(t('unsafeTitle'));
+			return;
+		}
 		const incoming = parseOutline(clip);
 		if (incoming.length === 0) return;
 		if (!remapPastedBlocks(this.doc, incoming, path => this.linksHere(path))) {
@@ -2525,6 +2806,11 @@ export class SproutMapView extends TextFileView {
 		const first = pasteSubtree(this.doc, targetId, incoming);
 		if (!first) return;
 		if (!this.preserveHeadingTargets(graph, before.root)) return;
+		if (!preservesOutline(this.doc)) {
+			this.restoreSnapshot(before);
+			new Notice(t('unsafeTitle'));
+			return;
+		}
 		this.pushUndo(before);
 		this.collapsedIds.delete(targetId);
 		this.selectedId = first.id;
@@ -2538,6 +2824,7 @@ export class SproutMapView extends TextFileView {
 		opts?: { seedText?: string; selectAll?: boolean },
 	): void {
 		if (this.locked) return;
+		this.linkNav?.cancel();
 		const node = findNode(this.doc.root, nodeId);
 		const layout = this.rendered?.nodes.get(nodeId);
 		if (!node || !layout) {
@@ -2546,14 +2833,16 @@ export class SproutMapView extends TextFileView {
 			return;
 		}
 
-		// The mobile field stays docked while the map can still pan and zoom.
+		// A keyboard selection can be offscreen after a pan or explicit Fit.
+		this.viewport.finishAnimation();
+		if (this.viewport.scale * this.style().fontSize < 12) this.locate(nodeId, false);
 		if (Platform.isMobile) {
-			this.viewport.finishAnimation();
 			this.viewport.keepEditingTopicVisible(layout.svgX, layout.svgY, layout.width, layout.height);
 		} else {
-			if (isNew) this.revealNode(nodeId, false);
-			// The editor is outside the transformed SVG. Settle any previous keyboard pan first.
-			this.viewport.finishAnimation();
+			this.revealNode(nodeId, false);
+			const size = this.viewport.viewportSize;
+			// A one-character replacement must not start in a pane too small to show input.
+			if (opts?.seedText !== undefined && size && (size.width < 96 || size.height < 44)) return;
 		}
 
 		// The input overlay uses the final coordinates, even during a rapid edit after folding.
@@ -2608,13 +2897,17 @@ export class SproutMapView extends TextFileView {
 		if (this.locked) return;
 		if (isVirtualRoot) {
 			if (value && this.file && value !== this.file.basename) {
+				const { file, doc, revision, accessVersion } = this;
 				const folder = this.file.parent?.path;
 				const nextPath = folder && folder !== '/' ? `${folder}/${value}.md` : `${value}.md`;
 				try {
 					await this.app.fileManager.renameFile(this.file, nextPath);
 				} catch {
 					new Notice(t('noticeRenameFailed'));
+					return;
 				}
+				if (file !== this.file || doc !== this.doc || revision !== this.revision ||
+					this.locked || this.accessVersion !== accessVersion || this.stageEl?.isConnected === false) return;
 			}
 			if (action !== 'done') {
 				this.triggerAddChild(this.doc.root.id);
@@ -2635,36 +2928,40 @@ export class SproutMapView extends TextFileView {
 			this.viewportEl.focus({ preventScroll: true });
 			return;
 		}
+		if (isNew && this.draft?.id !== nodeId) return;
 		const previous = node.text;
 		if (!value && editableTitle(previous) !== previous) new Notice(t('crossLinkInvalid'));
 		value = preserveBlockId(previous, value);
 		const changed = value !== previous;
 		if (changed) {
-			const suffix = node.marker.startsWith('#') && !node.section?.suffix.trim() ? headingSuffix(value) : '';
-			const anchor = blockId(value.slice(0, value.length - suffix.length));
-			if (anchor && anchor !== blockId(previous) && this.connections().blocks.has(anchor)) {
-				if (isNew) this.cancelDraft(nodeId);
-				this.rendered?.nodes.get(nodeId)?.el.classList.remove('sm-editing');
-				new Notice(t('crossLinkAmbiguous'));
-				this.viewportEl.focus({ preventScroll: true });
-				return;
-			}
-			const before = !isNew ? this.snapshot() : undefined;
-			const graph = node.marker.startsWith('#') ? this.connections() : undefined;
-			node.text = value;
-			if (graph && !refreshHeadingLinks(this.doc, graph)) {
+			const reject = (message: string) => {
 				node.text = previous;
 				if (isNew) this.cancelDraft(nodeId);
 				this.rendered?.nodes.get(nodeId)?.el.classList.remove('sm-editing');
-				new Notice(t('crossLinkRename'));
 				this.viewportEl.focus({ preventScroll: true });
-				return;
+				if (value) recoverDraft(this.app, value, message);
+				else new Notice(message);
+			};
+			const suffix = node.marker.startsWith('#') && !node.section?.suffix.trim() ? headingSuffix(value) : '';
+			const anchor = blockId(value.slice(0, value.length - suffix.length));
+			if (anchor && anchor !== blockId(previous) && this.connections().blocks.has(anchor)) {
+				return reject(t('crossLinkAmbiguous'));
 			}
+			const before = isNew ? this.draft?.before : this.snapshot();
+			const graph = node.marker.startsWith('#') || blockId(previous) ? this.connections() : undefined;
+			node.text = stableTitle(node, value);
+			if (!safeTitleChange(this.doc, node, previous)) return reject(t('unsafeTitle'));
+			if (graph && node.marker.startsWith('#') && !refreshHeadingLinks(this.doc, graph)) {
+				return reject(t('crossLinkRename'));
+			}
+			if (node.text !== value) new Notice(t('literalTitle'));
+			if (graph) refreshReferenceLabels(graph, node, previous);
 			if (before) this.pushUndo(before);
 		}
 		if (isNew) this.draft = undefined;
 
-		// Snapshot the edited text before inserting the next node, but publish both changes once.
+		// Publish only the completed topic. The following preview performs the redraw.
+		if (changed && (action === 'add-child' || action === 'add-sibling')) this.commitChange(undefined, nodeId, true);
 		if (action === 'add-child') {
 			this.triggerAddChild(nodeId);
 		} else if (action === 'add-sibling') {
@@ -2813,7 +3110,7 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private moveBranch(source: string, destination: string): boolean {
-		if (this.locked) return false;
+		if (this.locked || this.draft) return false;
 		const before = this.snapshot();
 		const graph = this.connections();
 		if (!reparentNode(this.doc, source, destination)) return false;
@@ -2952,7 +3249,12 @@ export class SproutMapView extends TextFileView {
 			const nodeTags = node && !isVirtualRoot ? topicInline(node, this.doc.references).tags : [];
 
 			if (node && !isVirtualRoot) {
-				const count = this.connections().neighbours.get(nodeId)?.size;
+				const related = this.connections().neighbours.get(nodeId);
+				const count = related?.size;
+				const missing = this.connections().unresolved.get(nodeId);
+				if (missing?.length) menu.addItem(item => item.setTitle(t('linkUnresolved') + ' (' + missing.length + ')')
+					.setIcon('unlink').onClick(() => this.deferAfterMenu(() => this.showLinkOverview(nodeId))));
+				if (!count && this.locked && !missing?.length) this.addLinkOverview(menu);
 				if (count) menu.addItem(item => item.setTitle(t('crossLinks') + ' (' + count + ')').setIcon('link')
 					.onClick(() => this.deferAfterMenu(() => this.openLinks(nodeId))));
 				if (!this.locked) menu.addItem(item => item.setTitle(t('crossLinkTo')).setIcon('link-2')
@@ -3094,7 +3396,7 @@ export class SproutMapView extends TextFileView {
 			);
 
 			if (!isVirtualRoot) {
-				const line = serializeDoc(this.doc).lines.get(nodeId);
+				const line = this.committedRevision().serialized.lines.get(nodeId);
 				menu.addItem((item) =>
 					item
 						.setTitle(t('ctxJumpMarkdown'))
@@ -3131,6 +3433,7 @@ export class SproutMapView extends TextFileView {
 		menu.addSeparator();
 		this.addFocusItem(menu);
 		this.addFoldItem(menu);
+		this.addLinkOverview(menu);
 		menu.addSeparator();
 		this.addExportItems(menu);
 		menu.addSeparator();
@@ -3181,8 +3484,9 @@ export class SproutMapView extends TextFileView {
 	}
 
 	private addExportItems(menu: Menu): void {
-		if (this.linkLayer?.hasVisibleLinks) {
-			menu.addItem(item => item.setTitle(t('crossLinkExport')).setIcon('link').setChecked(this.includeLinks())
+		const count = this.linkLayer?.visibleCount;
+		if (count) {
+			menu.addItem(item => item.setTitle(t('crossLinkExport') + ' (' + count + ')').setIcon('link').setChecked(this.includeLinks())
 				.onClick(() => { this.exportLinks = !this.includeLinks(); }));
 			menu.addSeparator();
 		}
@@ -3276,6 +3580,8 @@ export class SproutMapView extends TextFileView {
 
 	openSearch(): void {
 		if (!this.searchBar) return;
+		this.linkNav?.cancel();
+		this.linkPanel?.close();
 		this.editor.commitAndClose();
 		this.notePopover.saveAndClose();
 		const wasOpen = this.searchBar.isOpen();
@@ -3333,8 +3639,9 @@ export class SproutMapView extends TextFileView {
 		}
 		if (changed) this.renderMap(true);
 		else this.paintSearchHits();
-		this.selectNode(id, true);
-		if (Platform.isMobile) this.locate(id);
+		const locate = Platform.isMobile || this.viewport.scale * this.style().fontSize < 12;
+		this.selectNode(id, !locate);
+		if (locate) this.locate(id);
 	}
 
 	/** Folds the branches the search opened again, except those leading to `keepId`. */
@@ -3381,8 +3688,7 @@ export class SproutMapView extends TextFileView {
 	// Markdown editors showing the same note
 
 	private getLineIndex(): LineIndex {
-		this.lineIndex ??= buildLineIndex(this.doc);
-		return this.lineIndex;
+		return this.committedRevision().index();
 	}
 
 	/** Selects the topic under the cursor of a Markdown editor showing this note. */
@@ -3439,6 +3745,7 @@ export class SproutMapView extends TextFileView {
 
 	/** Highlights the selected topic's line in linked editors; `force` re-applies after they reload. */
 	syncLinkedEditor(force = false): void {
+		if (this.draft) return;
 		const path = this.file?.path;
 		if (!path || !hasLinkedEditor(path)) {
 			this.linkedSent = null;

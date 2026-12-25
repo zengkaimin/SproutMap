@@ -2,7 +2,9 @@ import { contentLines } from './blocks';
 import { blockId, CrossLinks, editableTitle, linkAlias, linkLines, type CrossLink, type LinkLocation, type LinkSpan, type SameFile } from './cross-links';
 import { headingLevel } from './sections';
 import { serializeDoc } from './serialize';
-import { cloneTree, walk } from './tree';
+import { cloneTree } from './tree';
+import { preservesOutline } from './markdown-edits';
+import { createNode } from './parse';
 import type { MapDoc, MapNode } from './types';
 
 /** IDs are native Obsidian anchors. Only the Markdown editor edits an existing anchor. */
@@ -92,7 +94,7 @@ function writeLines(node: MapNode, where: LinkLocation, lines: string[]) {
 }
 
 /** Work right to left; identical links inside inline code must never match these offsets. */
-function applyEdits(node: MapNode, edits: Edit[]) {
+function applyEdits(node: MapNode, edits: Edit[], unlink = false) {
 	const groups = new Map<LinkLocation, Edit[]>();
 	for (const edit of edits) {
 		const list = groups.get(edit.span.where) ?? [];
@@ -111,10 +113,45 @@ function applyEdits(node: MapNode, edits: Edit[]) {
 				lines.splice(line, 1);
 			} else {
 				// Unlink existing prose in place, keeping the visible label and surrounding text.
-				lines[line] = current.slice(0, start) + (replacement || plainLabel(span)) + current.slice(end);
+				let text = current.slice(0, start) + (replacement || plainLabel(span)) + current.slice(end);
+				if (unlink) {
+					// A caret outside the reference can join its caption and become a new ID.
+					const anchor = /(^|[ \t])(\^[a-zA-Z0-9-]+)(?=[ \t]*$)/;
+					const id = anchor.exec(text)?.[2];
+					if (id && anchor.exec(current)?.[2] !== id) text = text.replace(anchor, '$1\\$2');
+				}
+				lines[line] = text;
 			}
 		}
 		writeLines(node, where, lines);
+	}
+}
+
+/** Update standalone canonical references only. Inline prose, file-qualified references
+ * and authored captions that differ from the previous topic name are never rewritten. */
+export function refreshReferenceLabels(previous: CrossLinks, renamed: MapNode, oldText: string) {
+	const block = blockId(oldText);
+	if (block !== blockId(renamed.text) || (!block && !headingLevel(renamed))) return;
+	const old = linkAlias({ ...renamed, text: oldText }, previous.doc.references);
+	const next = linkAlias(renamed, previous.doc.references);
+	if (!old || old === next) return;
+	for (const pair of previous.neighbours.get(renamed.id)?.values() ?? []) {
+		const source = previous.nodes.get(pair.id);
+		if (!source || !pair.incoming) continue;
+		for (const span of pair.incoming.spans) {
+			if (span.where !== 'notes' || !span.target.startsWith('#') ||
+				span.raw !== '[[' + span.target + '|' + old + ']]') continue;
+			const line = source.notes[span.line];
+			if (!line) continue;
+			// A qualified heading may have just been shortened by refreshHeadingLinks.
+			const current = line.trim();
+			const suffix = '|' + old + ']]';
+			if (!current.startsWith('[[#') || !current.endsWith(suffix)) continue;
+			const target = current.slice(3, -suffix.length);
+			if (!target || /[[\]|]/.test(target)) continue;
+			const replacement = '[[#' + target + (next && next !== target ? '|' + next : '') + ']]';
+			source.notes[span.line] = line.replace(current, () => replacement);
+		}
 	}
 }
 
@@ -124,11 +161,15 @@ export function removeCrossLink(graph: CrossLinks, from: string, to: string): bo
 	const node = graph.nodes.get(from);
 	if (!node || !link) return false;
 	if (link.spans.some(s => linkLines(node, s.where)[s.line]?.slice(s.start, s.end) !== s.raw)) return false;
-	const before = headingLevel(node) && link.spans.some(s => s.where === 'title') ? { ...node, notes: [...node.notes] } : null;
+	const before = { ...node, notes: [...node.notes] };
+	const heading = headingLevel(node) && link.spans.some(s => s.where === 'title');
 	applyEdits(node, link.spans.map(span => ({
 		span, replacement: graph.canonical(span, to) ? '' : plainLabel(span),
-	})));
-	if (before && !refreshHeadingLinks(graph.doc, graph)) {
+	})), true);
+	// Joining the surrounding text with a former caption can form a fresh list marker.
+	if (blockId(before.text) !== blockId(node.text) || !preservesOutline(graph.doc) ||
+		[...new CrossLinks(graph.doc).duplicateBlocks].some(id => !graph.duplicateBlocks.has(id)) ||
+		(heading && !refreshHeadingLinks(graph.doc, graph))) {
 		Object.assign(node, before);
 		return false;
 	}
@@ -220,17 +261,16 @@ export function branchForClipboard(graph: CrossLinks, branch: MapNode): MapNode 
 /** Anchor internal references before a pasted heading can be demoted to a bullet
  * or shadowed by the original. No source file or shared definition is modified. */
 export function remapPastedBlocks(doc: MapDoc, incoming: MapNode[], sameFile?: SameFile): boolean {
-	const copy = new CrossLinks({ ...doc, mode: 'file', root: { ...doc.root, children: incoming } }, sameFile);
+	const copy = new CrossLinks({ ...doc, mode: 'file', beforeLines: [], afterLines: [], root: createNode({ children: incoming }) }, sameFile);
+	if (copy.duplicateBlocks.size) return false;
 	if (!copy.blocks.size && !copy.links.length) return true;
 	const taken = usedBlocks(doc);
-	const existing = new Set<string>();
-	walk(doc.root, node => {
-		const id = blockId(node.text);
-		if (id) existing.add(id);
-	});
+	const existing = new CrossLinks(doc).blocks;
 	for (const id of copy.blocks.keys()) taken.add(id);
+	// Never rewrite ordinary paragraphs or guess which definition a pasted reference meant.
+	for (const id of copy.proseBlocks) if (existing.has(id)) return false;
 	for (const [id, owner] of copy.blocks) {
-		if (!owner) return false;
+		if (!owner) continue;
 		if (existing.has(id)) {
 			const node = copy.nodes.get(owner)!;
 			node.text = node.text.slice(0, -id.length) + unusedBlockId(taken);

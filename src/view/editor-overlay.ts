@@ -42,6 +42,7 @@ export class TopicEditorOverlay {
 	private finished = false;
 	private allowBlurCommit = false;
 	private blurGuardTimer: number | null = null;
+	private resize?: ResizeObserver;
 
 	constructor(hostEl: HTMLElement) {
 		this.hostEl = hostEl;
@@ -49,6 +50,15 @@ export class TopicEditorOverlay {
 
 	get activeNodeId(): string | null {
 		return this.session?.nodeId ?? null;
+	}
+
+	get draftText(): string | undefined {
+		return this.inputEl?.value;
+	}
+
+	retarget(nodeId: string): void {
+		// Preserve the native input, caret, undo buffer and any ongoing IME composition.
+		if (this.session) this.session.nodeId = nodeId;
 	}
 
 	isComposing(): boolean {
@@ -104,6 +114,19 @@ export class TopicEditorOverlay {
 		});
 
 		this.wrapEl = wrap;
+		if (!options.mobile && typeof ResizeObserver !== 'undefined') {
+			// The mirror grows while typing. Clamp the actual box, not the maximum width,
+			// so short titles still sit exactly on top of their labels.
+			this.resize = new ResizeObserver(([entry]) => {
+				const box = entry?.borderBoxSize[0];
+				if (!box || this.wrapEl !== wrap) return;
+				wrap.setCssProps({
+					'--sm-edit-inset-x': `${box.inlineSize / 2 + 8}px`,
+					'--sm-edit-inset-y': `${box.blockSize / 2 + 4}px`,
+				});
+			});
+			this.resize.observe(wrap, { box: 'border-box' });
+		}
 		const textarea = this.inputEl ?? this.createInput(wrap);
 		this.inputEl = textarea;
 		textarea.value = options.initialText;
@@ -253,6 +276,8 @@ export class TopicEditorOverlay {
 		this.session = null;
 		this.inputEl = null;
 		this.mirror = null;
+		this.resize?.disconnect();
+		this.resize = undefined;
 		this.dock?.remove();
 		this.dock = null;
 		this.actions = null;

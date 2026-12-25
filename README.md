@@ -45,19 +45,31 @@ MindNode-style mind maps for Obsidian — rendered directly from standard Markdo
   - Native `[[wikilink]]` hover previews and `⌘/Ctrl + Click` navigation. When a topic has several links, click the individual label with the modifier held. Markdown links support balanced parentheses and explicit `[label][id]` references defined in the same note.
   - Trackpad pan & pinch-to-zoom, zoom controls, fit to view (`⌘/Ctrl + 0`)
 
+## Editing and reading an outline
+
+A new topic stays on the canvas as a draft until you confirm a title. **Esc** discards it without adding an undo step. Cutting a branch waits for clipboard confirmation. If the file, selection, editing permissions or content change while the clipboard is busy, the original branch stays in the map.
+
+When Markdown changes in a split editor, Sprout Map keeps your input and selection if it can still identify the same topic and field. If the edits conflict, copy your text from **Unsaved draft** before closing the dialog. When a note contains list items, choose **Keep as text** or **Create topics**. Sprout Map only offers conversions that preserve existing topics and their parents.
+
+Long compact outlines open at a readable scale. **Find in map** zooms in when a match would be too small to read. Use **Fit to view** to see the entire map. On this device, Sprout Map remembers the reading position for up to 40 outlines per vault. It stores paths, line numbers, line counts, offsets and zoom in local storage. No topic text is stored there.
+
 ## Cross-links between topics
 
 Right-click or long-press a topic and choose **Link to topic…**. Select another topic on the map, or use the search button to find it by name or branch path. Press **Esc** to cancel. The two topics keep their positions in the outline.
 
-The blue count shows how many other topics are connected, including topics inside folded branches. Select the count or a dashed line to see **Links to** and **Linked from**. Select a row to reveal that topic. **Back to** restores your previous position and closes branches the jump opened. In a side-by-side Markdown editor, the selected topic and related topic lines are highlighted together.
+The blue count shows how many other topics are connected, including topics inside folded branches. Below 85% zoom, the selected topic also has a full-size count button beside **Fit to view**. Select a count or a dashed line to see **Links to** and **Linked from**. Hover over a row or use **Tab** to highlight its endpoints. Select the row to reveal the topic, or press **Esc** to return to the map. **Back to** restores your previous position and closes branches the jump opened. In a side-by-side Markdown editor, the selected topic and related topic lines are highlighted together.
 
-Under **Map style → Layout → Cross-links**, choose **Smart** to show lines for the selected or hovered topic, **Show all** to see every pair of visible topics, or **Hide** to clear the overlay. The compact outline draws links along the right edge. The other five layouts use curves. **Include cross-links in images** controls whether PNG and SVG exports show the visible connections. Images omit the count buttons.
+Under **Map style → Layout → Cross-links**, choose **Smart** to show lines for the selected or hovered topic, **Show all** to see every pair of visible topics, or **Hide** to clear the overlay. The compact outline draws links along the right edge. The other five layouts use curves. **Export all links between expanded topics** shows how many lines a PNG or SVG will include when enabled. In Smart mode this includes pairs beyond the current selection. Images omit the count buttons.
 
-Links live in the Markdown itself. For example, `[[#Research]]` points to a heading and `[[#^tools|Tools]]` points to a list item ending in `^tools`. Sprout Map adds a reference to the source topic’s notes and supplies a block ID when needed. It uses explicit links within this note and skips ambiguous targets. In the link list, **Remove link** removes references in that direction, keeps surrounding text and leaves block IDs in place for other notes. You can undo or redo the change. Read-only maps support browsing and jumping.
+Open **More → Cross-links in this note** to inspect connections even when the lines are hidden. Select a pair to see its endpoints, or select an unresolved reference to open its line in Markdown. Identical topic paths are numbered in document order.
+
+Links live in the Markdown itself. For example, `[[#Research]]` points to a heading and `[[#^tools|Tools]]` points to a list item ending in `^tools`. Sprout Map adds a reference to the source topic’s notes and supplies a block ID when needed. It uses explicit links within this note and skips ambiguous targets. In the link list, **Remove link** removes references in that direction, keeps surrounding text and leaves block IDs in place for other notes. When the change affects a title or several occurrences, review the references before confirming. Renaming a target updates matching standalone labels and preserves custom captions and inline prose.
+
+Before deleting or cutting a branch, check the list of other topics that refer to it. Those references stay in the note. You can undo the removal or repair the references in Markdown. Read-only maps support browsing and jumping.
 
 ## Read-only mode
 
-Maps open read-only on phones and tablets and editable on desktop. Select the lock in the toolbar to switch modes. Change either default under **Settings → Sprout Map → Canvas**. Your choice for a specific map is stored in the plugin's `data.json` separately for mobile and desktop. Choose **More → Use default mode for this map** to follow the platform setting again.
+Maps open read-only on phones and tablets and editable on desktop. Select the lock in the toolbar to switch modes. Change either default under **Settings → Sprout Map → Canvas**. In versions of Obsidian with plugin settings search, you can also search for **read-only**, **layout** or **cross-links**. Your choice for a specific map is stored in the plugin's `data.json` separately for mobile and desktop. Choose **More → Use default mode for this map** to follow the platform setting again.
 
 While locked, drag from any topic to pan, double-tap a topic to center and enlarge it, or select a note to read and copy its text without opening the keyboard. Search, focus, folding, links, previews, copying and exporting still work. Unlock to edit, check tasks, move branches, change styles or use undo and redo. The lock applies to the map view. Edits made in Markdown still appear on the map.
 
@@ -91,6 +103,8 @@ npm run build
 npm run lint
 npm test
 ```
+
+To check large outlines in a local Chromium browser, run `node scripts/check-outline.mjs` from this directory. Pass the browser executable path as the first argument if needed. The check compares positions, paths and SVG exports with a full redraw at each spacing setting. It also checks that the focused cross-link stays visible when you switch between short and tall panes. It uses a temporary profile and generated topics.
 
 Copy `main.js`, `manifest.json`, and `styles.css` into:
 

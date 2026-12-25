@@ -32,13 +32,15 @@ function keyboardView() {
 }
 
 for (const action of ['add-child', 'add-sibling'] as const) {
-	test(`Tab then ${action} publishes once per key and preserves history`, () => {
+	test(`Tab then ${action} only saves completed titles and preserves history`, () => {
 		const { view, counts, key, commit, session } = keyboardView();
 		key('Tab');
 		const created = session().nodeId;
+		assert.equal(counts.saves, 0);
+		assert.equal(view.getViewData(), '- Root\n\t- First\n');
 		commit('新主题', action);
 		assert.notEqual(session().nodeId, created);
-		assert.deepEqual(counts, { renders: 2, saves: 2, canvasFocus: 0 });
+		assert.deepEqual(counts, { renders: 2, saves: 1, canvasFocus: 0 });
 		commit('下一个', 'done');
 		const final = view.getViewData();
 		assert.equal(final, '- Root\n\t- First\n\t\t- 新主题\n' +
@@ -109,6 +111,16 @@ test('Parent on an empty sibling draft discards the draft and goes up one level'
 	assert.equal(view.undoStack.length, 0);
 });
 
+test('cancelling an empty preview never writes and Shift+Tab can leave the canvas', () => {
+	const { view, counts, key, session } = keyboardView();
+	view.handleKeydown({ key: 'Tab', shiftKey: true, preventDefault() { assert.fail('trapped'); } });
+	assert.equal(session(), undefined);
+	key('Tab');
+	session().onCancel(session().nodeId, true);
+	assert.equal(counts.saves, 0);
+	assert.equal(view.undoStack.length, 0);
+});
+
 test('a stale deletion prompt cannot undo later edits', () => {
 	const { view, first } = keyboardView();
 	let restore: () => void;
@@ -123,6 +135,33 @@ test('a stale deletion prompt cannot undo later edits', () => {
 });
 
 // Minimal SVG group stub: tracks attributes and which node group it is attached to.
+test('saved Markdown and line ownership share a revision across redraws, never across edits', () => {
+	const { view, first, key, commit } = keyboardView();
+	const index = view.getLineIndex();
+	const original = view.getViewData();
+	assert.equal(view.getLineIndex(), index);
+	assert.equal(view.committedRevision().serialized.lines, index.byId);
+	key('Tab');
+	assert.equal(view.getViewData(), original);
+	assert.equal(view.getLineIndex().byId.has(view.selectedId), false, 'never expose the preview to a split editor');
+	commit('Second', 'done');
+	const second = view.selectedId;
+	const edited = view.getLineIndex();
+	assert.equal(edited.lines.join('\n'), view.getViewData());
+	assert.equal(edited.owners.get(2), second);
+	assert.notEqual(index, edited);
+	view.toggleTask(first.id, false);
+	assert.equal(view.getLineIndex().lines[1], '\t- [ ] First');
+	assert.equal(view.getViewData(), view.getLineIndex().lines.join('\n'));
+	view.undo();
+	assert.equal(view.getLineIndex().lines[1], '\t- First');
+	view.undo();
+	assert.equal(view.getViewData(), original);
+	assert.equal(view.getLineIndex().byId.has(second), false);
+	view.redo();
+	assert.equal(view.getLineIndex().byId.get(second), 2);
+});
+
 function svgStub(log: string[] = []) {
 	const attrs = new Map<string, string>();
 	const children: { attrs: Map<string, string> }[] = [];

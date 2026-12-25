@@ -12,6 +12,14 @@ export interface MeasuredBox extends BoxSize {
 export interface CachedTopic {
 	key: string;
 	box: MeasuredBox;
+	/** Outline spacing is computed from Pele's row, before enlarging the hit area. */
+	row?: BoxSize;
+}
+
+/** A note dot is static. A quote can paint its body and edit either the opening or trailing prose. */
+export function hasQuotedLabel(node: MapNode): boolean {
+	const quoted = (line: string) => /^\s*>/.test(line);
+	return node.notes.some(quoted) || !!node.section?.tail.some(quoted);
 }
 
 /** Pele still owns placement. Reuse the painted group, but rebuild controls facing the new children. */

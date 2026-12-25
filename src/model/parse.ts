@@ -128,6 +128,11 @@ export function linkDefinitions(lines: string[], visible?: ReadonlySet<number>):
 	return refs.size ? refs : undefined;
 }
 
+export function singleTopicRoot(items: MapNode[]): MapNode | undefined {
+	const only = items.length === 1 ? items[0] : undefined;
+	return only && (headingLevel(only) || only.children.length) ? only : undefined;
+}
+
 /** Prose between lists belongs to their container, never to a deletable list item. */
 export function parseDoc(text: string): MapDoc {
 	const eol = text.includes('\r\n') ? '\r\n' : '\n';
@@ -197,8 +202,7 @@ export function parseDoc(text: string): MapDoc {
 		stack.push(node);
 	}
 	if (stack.length > 1) preserve(end, false);
-	const only = file.children.length === 1 ? file.children[0] : undefined;
-	const root = only && (headingLevel(only) || only.children.length) ? only : file;
+	const root = singleTopicRoot(file.children) ?? file;
 	return {
 		references: text.includes(']:') ? linkDefinitions(lines, visible) : undefined,
 		beforeLines: file.children.length ? beforeLines : lines,

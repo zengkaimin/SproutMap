@@ -79,7 +79,8 @@ test('touch padding picks the nearer control, leaves text alone and prioritizes 
 	let editing = false;
 	const group = { querySelectorAll: () => [fold, add], classList: { contains: () => editing } };
 	const map = { nodes: new Map([['a', { el: group, svgX: 10, svgY: 10, width: 50, height: 40 }]]) } as unknown as RenderedMap;
-	const viewport = new ViewportController({} as HTMLElement, {} as HTMLElement, () => {});
+	const stage = { setCssProps() {}, toggleClass() {} } as unknown as HTMLElement;
+	const viewport = new ViewportController({} as HTMLElement, stage, () => {});
 	const view = { ownerDocument: { elementFromPoint: () => null }, getBoundingClientRect: () => ({ left: 0, top: 0 }) } as unknown as HTMLElement;
 	const bg = { closest: (sel: string) => sel === '.sprout-map-surface' ? group : null } as unknown as Element;
 	assert.equal(touchTarget(view, map, viewport, bg, 18, 29), fold);
@@ -88,9 +89,18 @@ test('touch padding picks the nearer control, leaves text alone and prioritizes 
 	const text = { closest: (sel: string) => sel.startsWith('[') ? null : group } as unknown as Element;
 	assert.equal(touchTarget(view, map, viewport, text, 18, 10), text);
 	viewport.scale = 0.3;
+	viewport.apply();
 	const hit = { closest: (sel: string) => sel.startsWith('[') ? add : group } as unknown as Element;
 	assert.equal(touchTarget(view, map, viewport, hit, 30, 10), group);
+	viewport.scale = 0.44;
+	viewport.apply();
+	assert.equal(touchTarget(view, map, viewport, bg, 18, 29), bg);
+	assert.equal(touchTarget(view, map, viewport, hit, 30, 10), group);
+	viewport.scale = 0.49;
+	viewport.apply();
+	assert.equal(touchTarget(view, map, viewport, bg, 18, 29), fold);
 	viewport.scale = 2.4;
+	viewport.apply();
 	editing = true;
 	assert.equal(touchTarget(view, map, viewport, hit, 30, 10), view);
 	assert.equal(touchTarget(view, map, viewport, bg, 18, 29), bg);

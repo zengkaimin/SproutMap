@@ -1,4 +1,5 @@
 import { RichLabels } from './rich-label';
+import { prepareOutlineUpdate } from './outline-update';
 import type { QueueExcerpt } from './block-preview';
 import { topicPreviews } from '../model/previews';
 import { parse, register, render } from 'pele/core';
@@ -7,11 +8,11 @@ import mindmap from 'pele/diagrams/mindmap';
 import { t } from '../i18n';
 import { topicInline, topicImage, type NodeImage } from '../model/inline';
 import { indexSubtrees, pathTo, taskState, type SubtreeStats } from '../model/tree';
-import { reuseTopics, type CachedTopic, type MeasuredBox } from './node-cache';
+import { hasQuotedLabel, reuseTopics, type CachedTopic, type MeasuredBox } from './node-cache';
 import { MapDoc, MapNode } from '../model/types';
 import type { CrossLinks } from '../model/cross-links';
 import type { BranchShapeId, BranchStyleId, LayoutId, NodeStyleId, SpacingId } from '../settings';
-import { type BoxSize, type LabelPart, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
+import { type BoxSize, type LabelPart, type NodePlacement, type PelePlacement, computeCustomLayout, peleTextHeight, recoverPeleBoxes } from './layout';
 import { buildProgressIconSvg, buildTaperedBranchPath, taperWidthsForDepth } from './taper';
 import { measureTextWidth } from './text-check';
 import type { LabelWidths } from './label-widths';
@@ -434,9 +435,10 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		const icon = iconFor(entry);
 		if (icon) pNode.icon = icon;
 		// Preview callbacks, MathJax and vault URLs belong to this render only.
-		if (!previews.length && !entry.image && !entry.hasNote && !node.text.includes('$') &&
+		if (!previews.length && !entry.image && !hasQuotedLabel(node) && !node.text.includes('$') &&
 			!(doc.references?.size && node.text.includes('['))) {
-			keys.set(node.id, JSON.stringify([entry.isVirtualRoot ? fileTitle : node.text, node.task, pNode.class, icon, count]));
+			keys.set(node.id, JSON.stringify([entry.isVirtualRoot ? fileTitle : node.text, node.task, pNode.class,
+				icon, count, entry.parentId, entry.depth, collapsedIds.has(node.id) ? stats.get(node.id)?.count : 0]));
 		}
 	});
 
@@ -459,16 +461,22 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 
 	const parser = new DOMParser();
 	const parsedDoc = parser.parseFromString(result.svg, 'image/svg+xml');
-	let imported = hostEl.ownerDocument.importNode(parsedDoc.documentElement, true) as unknown as SVGSVGElement;
 	const previous = params.previous;
-	const reused = previous ? reuseTopics(imported, previous, keys) : null;
+	const update = previous && isCompact && !focusedIds
+		? prepareOutlineUpdate(previous, parsedDoc.documentElement, keys, spacing !== 'normal', parseTranslate) : undefined;
+	let imported = hostEl.ownerDocument.importNode(parsedDoc.documentElement, true) as unknown as SVGSVGElement;
+	const reused = previous && !update ? reuseTopics(imported, previous, keys) : null;
 
 	labels.mount(imported);
 	params.widths.finish();
 	if (focusedIds) imported.classList.add('sm-focus-mode');
 	imported.setAttribute('data-layout', layout);
 
-	if (previous) {
+	if (update) {
+		imported.setAttribute('aria-hidden', 'true');
+		imported.classList.add('sm-measure-rows');
+		hostEl.appendChild(imported);
+	} else if (previous) {
 		const svg = previous.svg;
 		for (const name of ['viewBox', 'width', 'height', 'class']) svg.setAttribute(name, imported.getAttribute(name) ?? '');
 		svg.replaceChildren(...Array.from(imported.childNodes));
@@ -484,7 +492,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	let svgWidth = result.width;
 	let svgHeight = result.height;
 
-	const nodes = new Map<string, NodeLayout>();
+	let nodes = new Map<string, NodeLayout>();
 	const ownerDoc = hostEl.ownerDocument;
 	const nodeGroups = imported.querySelectorAll<SVGGElement>('g.pele-node');
 
@@ -535,6 +543,8 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	});
 
 	// Pass 2: Lay out every arrangement except Pele's own two at normal spacing, which Pele already placed.
+	let rowSizes: ReadonlyMap<string, BoxSize> | undefined;
+	let customPositions: ReadonlyMap<string, NodePlacement> | undefined;
 	const customEdgeByChild = new Map<string, string>();
 	const customSideByNode = new Map<string, -1 | 0 | 1>();
 	const peleLaidOut = layout === 'balanced' || layout === 'compact';
@@ -554,10 +564,13 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 				placed.set(id, { ...at, box: measured.hasRect ? { width: measured.width, height: measured.height } : undefined });
 				if (!measured.hasRect) textHeights.set(id, peleTextHeight(fontSize, labelParts(nodeEl, fontSize)));
 			});
+			update?.restoreRowSizes(placed);
 			sizes = recoverPeleBoxes(doc.root, layout, collapsedIds, placed,
 				(id) => textHeights.get(id) ?? Math.round(fontSize * 1.5));
 		}
 		const computed = computeCustomLayout(doc.root, layout, sizes, collapsedIds, spacing, params.previousSplit);
+		if (isCompact) rowSizes = sizes;
+		customPositions = computed.positions;
 		nodeGroups.forEach((nodeEl) => {
 			const id = nodeEl.getAttribute('data-id');
 			if (!id) return;
@@ -598,7 +611,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 	// Pass 3: Decorate edges in Pele's exact DFS emission order (entries[1..n-1]).
 	const allEdges = imported.querySelectorAll<SVGPathElement>('g.pele-branch > g.pele-edges > path.pele-edge');
 	allEdges.forEach((edgeEl, idx) => {
-		const entry = entries[idx + 1];
+		const entry = update ? entryById.get(update.changed[idx]!) : entries[idx + 1];
 		if (!entry) return;
 		entry.edge = edgeEl;
 		edgeEl.setAttribute('data-child-id', entry.mapNode.id);
@@ -762,7 +775,7 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		const key = keys.get(id);
 		nodes.set(id, {
 			id,
-			cache: key ? { key, box: boxInfo } : undefined,
+			cache: key ? { key, box: boxInfo, row: rowSizes?.get(id) } : undefined,
 			x: pos.x,
 			y: pos.y,
 			svgX: rootOffset.x + pos.x,
@@ -777,6 +790,10 @@ export function renderMindmapInto(hostEl: HTMLElement, params: RenderParams): Re
 		});
 	});
 
+	if (update && previous) {
+		nodes = update.finish(imported, nodes, customPositions, customEdgeByChild);
+		imported = previous.svg;
+	}
 	if (selectedId) {
 		const selected = nodes.get(selectedId);
 		if (selected) showSelection(selected, layout);
